@@ -3,7 +3,7 @@ import { http } from '../../http';
 export interface Seg { kind: 'online' | 'offline' | 'unknown'; pct: number }
 export interface SubnetCard {
   id: number; name: string; cidr: string; vlanId: number | null;
-  usable: number; used: number; free: number; clients: number; devices: number; offline: number;
+  usable: number; used: number; seen?: number; free: number; clients: number; devices: number; offline: number;
 }
 export interface WanRow { gateway: string; label: string; isUp: boolean | null; ip: string | null }
 export interface OfflineAlert {

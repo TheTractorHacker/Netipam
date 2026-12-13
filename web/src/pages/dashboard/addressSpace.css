@@ -29,6 +29,7 @@
 .as-cell.dim { opacity: .15; }
 .as-cell.on, .as-sw.on { background: var(--accent); color: var(--accent-ink); }
 .as-cell.off, .as-sw.off { background: color-mix(in srgb, var(--bad) 22%, transparent); border-color: var(--bad); color: var(--bad); }
+.as-cell.seen, .as-sw.seen { background: repeating-linear-gradient(135deg, color-mix(in srgb, var(--warn) 40%, transparent) 0 3px, color-mix(in srgb, var(--warn) 18%, transparent) 3px 6px); border-color: var(--warn); color: var(--text); }
 .as-cell.res, .as-sw.res { background: var(--warn); color: #111; }
 .as-cell.dhcp, .as-sw.dhcp { background: transparent; border: 1px dashed var(--info); color: var(--info); }
 .as-cell.dep, .as-sw.dep { background: var(--bad); color: #fff; }

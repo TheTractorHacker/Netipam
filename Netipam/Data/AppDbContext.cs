@@ -15,6 +15,7 @@ public class AppDbContext : IdentityDbContext<ApplicationUser>
     public DbSet<Rack> Racks => Set<Rack>();
     public DbSet<AppSetting> AppSettings => Set<AppSetting>();
     public DbSet<IpAssignment> IpAssignments => Set<IpAssignment>();
+    public DbSet<IpObservation> IpObservations => Set<IpObservation>();
     public DbSet<UserColumnPreference> UserColumnPreferences => Set<UserColumnPreference>();
     public DbSet<UserAccessCategoryOrder> UserAccessCategoryOrders => Set<UserAccessCategoryOrder>();
     public DbSet<UserAccessItemOrder> UserAccessItemOrders => Set<UserAccessItemOrder>();
@@ -341,6 +342,15 @@ public class AppDbContext : IdentityDbContext<ApplicationUser>
         });
 
         // ---- IP Assignments (reservations) ----
+        modelBuilder.Entity<IpObservation>(entity =>
+        {
+            entity.Property(o => o.IpAddress).HasMaxLength(64).IsRequired();
+            entity.Property(o => o.Hostname).HasMaxLength(255);
+            entity.Property(o => o.MacAddress).HasMaxLength(32);
+            entity.Property(o => o.OpenPorts).HasMaxLength(512);
+            entity.HasIndex(o => o.IpAddress).IsUnique();
+        });
+
         modelBuilder.Entity<IpAssignment>(entity =>
         {
             entity.Property(i => i.IpAddress).HasMaxLength(64).IsRequired();

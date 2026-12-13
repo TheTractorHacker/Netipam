@@ -36,6 +36,7 @@
 .c-static { background: var(--accent); color: var(--accent-ink); }
 .c-dhcpused { background: var(--info); color: #fff; }
 .c-offline { background: transparent; border-color: var(--bad); color: var(--bad); }
+.c-seen { background: repeating-linear-gradient(135deg, color-mix(in srgb, var(--warn) 38%, transparent) 0 4px, color-mix(in srgb, var(--warn) 18%, transparent) 4px 8px); border-color: var(--warn); color: var(--text); }
 .c-reserved { background: var(--warn); color: #111; }
 .c-dhcp { background: transparent; border: 1px dashed var(--info); color: var(--info); }
 .c-deprecated { background: var(--bad); color: #fff; }

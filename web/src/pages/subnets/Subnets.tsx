@@ -114,7 +114,7 @@ function Util({ s }: { s: SubnetRow }) {
   return (
     <div className="subnets-util" title={`${s.usedIps} of ${s.usable} usable addresses in use`}>
       <div className="subnets-bar"><span className={tone} style={{ width: `${Math.max(pct, s.usedIps > 0 ? 2 : 0)}%` }} /></div>
-      <span className="num small">{s.usedIps.toLocaleString()} / {s.usable.toLocaleString()}</span>
+      <span className="num small">{s.usedIps.toLocaleString()} / {s.usable.toLocaleString()}{(s.seenIps ?? 0) > 0 && <span className="muted" title="Addresses a scan found answering that have no device record"> +{s.seenIps} unmanaged</span>}</span>
     </div>
   );
 }
@@ -194,9 +194,9 @@ export default function Subnets() {
           <table className="table subnets-table">
             <thead>
               <tr>
-                <th>Name</th><th>CIDR</th><th>VLAN</th><th>Usable range</th><th>Utilisation</th>
-                <th className="c">Clients</th><th className="c">Devices</th><th className="c">Offline</th>
-                <th>DHCP range</th><th>DNS</th><th>Next free IPs</th><th />
+                <th>Name</th><th>Network</th><th>Utilisation</th>
+                <th className="c">Hosts</th><th className="c">Offline</th>
+                <th>DHCP / DNS</th><th>Next free</th><th />
               </tr>
             </thead>
             <tbody>
@@ -206,18 +206,18 @@ export default function Subnets() {
                     <Link to={`/subnets/${s.id}/ips`} className="strong">{s.name}</Link>
                     {s.description && <div className="muted small subnets-desc">{s.description}</div>}
                   </td>
-                  <td className="mono">{s.cidr}{!s.validCidr && <span className="pill warn">invalid</span>}</td>
-                  <td>{s.vlanId ?? <span className="muted">—</span>}</td>
-                  <td className="mono small">{s.usableRange ?? '—'}</td>
-                  <td><Util s={s} /></td>
-                  <td className="c num">{s.clients}</td>
-                  <td className="c num">{s.devices}</td>
-                  <td className="c num">{s.offline > 0 ? <Badge tone="bad">{s.offline}</Badge> : 0}</td>
-                  <td className="mono small">
-                    {s.dhcpRangeStart && s.dhcpRangeEnd ? `${s.dhcpRangeStart} – ${s.dhcpRangeEnd}` : s.dhcpRangeStart || s.dhcpRangeEnd || <span className="muted">—</span>}
+                  <td>
+                    <div className="mono">{s.cidr}{!s.validCidr && <span className="pill warn">invalid</span>}{s.vlanId !== null && <span className="muted small"> · VLAN {s.vlanId}</span>}</div>
+                    <div className="mono small muted">{s.usableRange ?? '—'}</div>
                   </td>
-                  <td className="small"><Dns s={s} /></td>
-                  <td className="mono small">{s.nextFreeIps.length ? s.nextFreeIps.join(', ') : <span className="muted">—</span>}</td>
+                  <td><Util s={s} /></td>
+                  <td className="c num" title={`${s.clients} clients, ${s.devices} devices`}>{s.clients + s.devices}<div className="muted small">{s.devices}d · {s.clients}c</div></td>
+                  <td className="c num">{s.offline > 0 ? <Badge tone="bad">{s.offline}</Badge> : <span className="muted">0</span>}</td>
+                  <td className="small">
+                    <div className="mono">{s.dhcpRangeStart && s.dhcpRangeEnd ? `${s.dhcpRangeStart} – ${s.dhcpRangeEnd}` : s.dhcpRangeStart || s.dhcpRangeEnd || <span className="muted">no DHCP range</span>}</div>
+                    <div className="muted"><Dns s={s} /></div>
+                  </td>
+                  <td className="mono small">{s.nextFreeIps.length ? s.nextFreeIps.map((ip) => <div key={ip}>{ip}</div>) : <span className="muted">none free</span>}</td>
                   <td>
                     <div className="row-actions">
                       <Link className="btn sm" to={`/subnets/${s.id}/ips`}>IPs</Link>

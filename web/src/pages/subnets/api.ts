@@ -9,7 +9,7 @@ export interface SubnetRow {
   id: number; name: string; cidr: string; description: string | null; vlanId: number | null;
   dhcpRangeStart: string | null; dhcpRangeEnd: string | null; dns1: string | null; dns2: string | null;
   validCidr: boolean; usableRange: string | null; usable: number | null; total: number | null;
-  usedIps: number; clients: number; devices: number; offline: number; nextFreeIps: string[];
+  usedIps: number; seenIps?: number; clients: number; devices: number; offline: number; nextFreeIps: string[];
 }
 export interface SubnetList { freeIpCount: number; items: SubnetRow[] }
 
@@ -18,7 +18,7 @@ export interface CidrPreview {
   usableRange?: string; usable?: number; total?: number;
 }
 
-export type IpStatus = 'available' | 'reserved' | 'dhcp' | 'deprecated' | 'assignedStatic' | 'assignedDhcp';
+export type IpStatus = 'available' | 'seen' | 'reserved' | 'dhcp' | 'deprecated' | 'assignedStatic' | 'assignedDhcp';
 
 export interface IpDevice {
   id: number; name: string; hostname: string | null; macAddress: string | null; ipDisplay: string;
@@ -28,12 +28,15 @@ export interface IpDevice {
   isOnline: boolean; isStatusTracked: boolean; lastSeenAt: string | null; lastOnlineAt: string | null;
 }
 export interface IpReservation { id: number; status: 'Reserved' | 'DHCP' | 'Deprecated'; notes: string | null; updatedUtc: string }
+export interface IpObservation { hostname: string | null; mac: string | null; ports: number[]; lastSeenUtc: string }
 export interface IpRow {
+  /** Set when a scan saw something answering here (the address may have no device record). */
+  observation?: IpObservation | null;
   ip: string; status: IpStatus; isUsed: boolean; inDhcp: boolean; online: boolean;
   reservation: IpReservation | null; devices: IpDevice[];
 }
 /** One /24 slice of a large subnet (too big to draw per-IP). */
-export interface IpBlock { cidr: string; used: number; online: number; offline: number; reserved: number; free: number; usable: number }
+export interface IpBlock { cidr: string; used: number; online: number; offline: number; reserved: number; seen?: number; free: number; usable: number }
 export interface SubnetIps {
   /** True when the subnet is too large for a per-IP map; `blocks` summarises it and `?block=` drills in. */
   large?: boolean;

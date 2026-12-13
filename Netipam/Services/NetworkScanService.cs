@@ -4,6 +4,7 @@ using System.Net;
 using System.Net.NetworkInformation;
 using System.Globalization;
 using System.Net.Sockets;
+using Microsoft.EntityFrameworkCore;
 using Netipam.Data;
 
 namespace Netipam.Services;
@@ -65,7 +66,36 @@ public sealed class NetworkScanService
     private readonly List<Job> _jobs = new();
     private readonly ILogger<NetworkScanService> _log;
 
-    public NetworkScanService(ILogger<NetworkScanService> log) => _log = log;
+    private readonly IServiceScopeFactory _scopes;
+    public NetworkScanService(ILogger<NetworkScanService> log, IServiceScopeFactory scopes) { _log = log; _scopes = scopes; }
+
+    /// <summary>Remember every address that answered, so the address map never calls an occupied IP free.</summary>
+    private async Task PersistObservationsAsync(Job job)
+    {
+        try
+        {
+            if (job.Results.IsEmpty) return;
+            using var scope = _scopes.CreateScope();
+            var db = scope.ServiceProvider.GetRequiredService<Netipam.Data.AppDbContext>();
+            var now = DateTime.UtcNow;
+            var ips = job.Results.Keys.Select(IpCidr.UIntToIPv4).ToList();
+            var existing = await db.IpObservations.Where(o => ips.Contains(o.IpAddress)).ToDictionaryAsync(o => o.IpAddress);
+            foreach (var kv in job.Results)
+            {
+                var ip = IpCidr.UIntToIPv4(kv.Key);
+                var r = kv.Value;
+                var ports = string.Join(",", r.Open.Distinct().OrderBy(x => x).Take(64));
+                if (!existing.TryGetValue(ip, out var o))
+                    db.IpObservations.Add(o = new IpObservation { IpAddress = ip, FirstSeenUtc = now });
+                o.LastSeenUtc = now;
+                if (!string.IsNullOrWhiteSpace(r.Hostname)) o.Hostname = r.Hostname!.Length > 255 ? r.Hostname[..255] : r.Hostname;
+                if (!string.IsNullOrWhiteSpace(r.Mac)) o.MacAddress = r.Mac;
+                o.OpenPorts = ports.Length == 0 ? null : ports;
+            }
+            await db.SaveChangesAsync();
+        }
+        catch (Exception ex) { _log.LogWarning(ex, "Could not save scan observations"); }
+    }
 
     // ---------- validation helpers ----------
     public static bool IsPrivate(IpCidr.CidrInfo info)
@@ -228,6 +258,7 @@ public sealed class NetworkScanService
             finalState = "failed";
         }
         // Publish FinishedUtc before the volatile State write so pollers never see a finished state without it.
+        if (finalState != "failed") await PersistObservationsAsync(job);
         job.FinishedUtc = DateTime.UtcNow;
         job.State = finalState;
         try { job.Gate?.Dispose(); job.DnsGate?.Dispose(); } catch { }

@@ -21,7 +21,7 @@ interface Filters {
 }
 const DEFAULTS: Filters = {
   status: 'all', hideIgnored: true, hideDhcp: false, type: '', location: '', subnet: '',
-  view: 'cards', sort: 'Name', dir: 'asc',
+  view: 'table', sort: 'Name', dir: 'asc',
 };
 function loadFilters(kind: Kind): Filters {
   try {

@@ -219,6 +219,13 @@ public sealed partial class DashboardApi : IApiModule
                 })
                 .ToListAsync(ct);
 
+            // Addresses a scan saw answering count as occupied, even with no device record.
+            var seenSince = DateTime.UtcNow.AddDays(-30);
+            var observedIps = (await db.IpObservations.AsNoTracking().Where(o => o.LastSeenUtc >= seenSince)
+                .Select(o => o.IpAddress).ToListAsync(ct))
+                .Select(x => IpCidr.TryParseIPv4(x, out var ou, out _) ? (uint?)ou : null)
+                .Where(x => x.HasValue).Select(x => x!.Value).ToList();
+
             var subnets = (await db.Subnets.AsNoTracking()
                 .Select(s => new { s.Id, s.Name, s.Cidr, s.VlanId })
                 .ToListAsync(ct))
@@ -228,6 +235,7 @@ public sealed partial class DashboardApi : IApiModule
             {
                 var usable = 0;
                 var used = 0;
+                var seenCount = 0;
                 if (!string.IsNullOrWhiteSpace(s.Cidr) && IpCidr.TryParseIPv4Cidr(s.Cidr.Trim(), out var info, out _))
                 {
                     usable = (int)Math.Min(int.MaxValue, info.UsableAddresses);
@@ -239,13 +247,15 @@ public sealed partial class DashboardApi : IApiModule
                         if (ip < info.NetworkUInt || ip > info.BroadcastUInt) continue;
                         set.Add(ip);
                     }
+                    foreach (var ou in observedIps)
+                        if (ou >= info.NetworkUInt && ou <= info.BroadcastUInt && set.Add(ou)) seenCount++;
                     used = set.Count;
                 }
                 var inSubnet = all.Where(d => d.SubnetId == s.Id).ToList();
                 return new
                 {
                     s.Id, name = s.Name ?? "", cidr = s.Cidr ?? "", s.VlanId,
-                    usable, used, free = usable > 0 ? Math.Max(usable - used, 0) : 0,
+                    usable, used, seen = seenCount, free = usable > 0 ? Math.Max(usable - used, 0) : 0,
                     clients = inSubnet.Count(d => !d.IsDevice),
                     devices = inSubnet.Count(d => d.IsDevice),
                     offline = inSubnet.Count(d => d.IsStatusTracked && !d.IsOnline && !d.IgnoreOffline)

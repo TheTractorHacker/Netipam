@@ -444,8 +444,8 @@ export default function Dashboard() {
           <div className="dash-panels">
             {data.offlineAlerts.length > 0 && <OfflinePanel d={data} canEdit={edit} onDone={onDone} />}
             {data.firmwareAlerts.length > 0 && <FirmwarePanel d={data} canEdit={edit} onDone={onDone} />}
-            <CriticalPanel d={data} />
-            <DiscoveryPanel d={data} canEdit={edit} onDone={onDone} />
+            {data.criticalDevices.length > 0 && <CriticalPanel d={data} />}
+            {data.discoveryAlerts.length > 0 && <DiscoveryPanel d={data} canEdit={edit} onDone={onDone} />}
           </div>
         </div>
       )}

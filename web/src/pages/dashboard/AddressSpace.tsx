@@ -3,19 +3,20 @@ import { Link, useNavigate } from 'react-router-dom';
 import { useMutation, useQueries, useQueryClient } from '@tanstack/react-query';
 import { subnetsApi, type IpBlock, type IpRow, type IpStatus } from '../subnets/api';
 import type { SubnetCard } from './api';
-import { Badge, useToast } from '../../components/kit';
+import { Badge, timeAgo, useToast } from '../../components/kit';
 import { Empty } from '../../components/ui';
 import { useCan } from '../../auth';
 import './addressSpace.css';
 
 const MAX_CELLS = 1024;
 const LABEL: Record<IpStatus, string> = {
-  available: 'Free', reserved: 'Reserved', dhcp: 'DHCP pool', deprecated: 'Deprecated',
+  available: 'Free', seen: 'In use (unmanaged)', reserved: 'Reserved', dhcp: 'DHCP pool', deprecated: 'Deprecated',
   assignedStatic: 'In use (static)', assignedDhcp: 'In use (DHCP)',
 };
 
 function kind(r: IpRow): string {
   if (r.isUsed) return r.online ? 'on' : 'off';
+  if (r.status === 'seen') return 'seen';
   if (r.status === 'reserved') return 'res';
   if (r.status === 'dhcp') return 'dhcp';
   if (r.status === 'deprecated') return 'dep';
@@ -86,7 +87,7 @@ export default function AddressSpace({ subnets, refetchMs }: { subnets: SubnetCa
       <div className="as-head">
         <h2 id="as-h">Address space</h2>
         <div className="as-legend" role="group" aria-label="Filter by state">
-          {([['free', 'Free'], ['on', 'Online'], ['off', 'Offline'], ['res', 'Reserved'], ['dhcp', 'DHCP']] as const).map(([k, l]) => (
+          {([['free', 'Free'], ['on', 'Online'], ['off', 'Offline'], ['seen', 'Unmanaged'], ['res', 'Reserved'], ['dhcp', 'DHCP']] as const).map(([k, l]) => (
             <button key={k} type="button" className={'as-key' + (only === k ? ' active' : '')} aria-pressed={only === k}
               onClick={() => setOnly(only === k ? null : k)}>
               <i className={`as-sw ${k}`} />{l}
@@ -192,6 +193,16 @@ export default function AddressSpace({ subnets, refetchMs }: { subnets: SubnetCa
                 </dl>
                 {row.devices.length > 1 && <div className="muted">+{row.devices.length - 1} more device(s) share this IP</div>}
               </div>
+            ) : row.observation && row.status === 'seen' ? (
+              <div className="as-ins-dev">
+                <div className="as-ins-name">Answers on the network, but not in your inventory</div>
+                <dl>
+                  {row.observation.hostname && <><dt>Hostname</dt><dd>{row.observation.hostname}</dd></>}
+                  {row.observation.mac && <><dt>MAC</dt><dd className="mono">{row.observation.mac}</dd></>}
+                  {row.observation.ports.length > 0 && <><dt>Ports</dt><dd>{row.observation.ports.join(', ')}</dd></>}
+                  <dt>Seen</dt><dd>{timeAgo(row.observation.lastSeenUtc)}</dd>
+                </dl>
+              </div>
             ) : row.reservation ? (
               <div className="as-ins-dev">{row.reservation.notes ? row.reservation.notes : <span className="muted">No note on this reservation.</span>}</div>
             ) : (
@@ -202,7 +213,7 @@ export default function AddressSpace({ subnets, refetchMs }: { subnets: SubnetCa
               <button type="button" className="btn sm" onClick={async () => toast((await copy(row.ip)) ? `Copied ${row.ip}` : row.ip)}>Copy IP</button>
               {dev && <Link className="btn sm" to={`/${dev.isDevice ? 'devices' : 'clients'}?open=${dev.id}`}>Open {dev.isDevice ? 'device' : 'client'}</Link>}
               {dev?.accessHref && <a className="btn sm" href={dev.accessHref} target="_blank" rel="noopener noreferrer">Open access link</a>}
-              {edit && !row.isUsed && row.status === 'available' && (
+              {edit && !row.isUsed && (row.status === 'available' || row.status === 'seen') && (
                 <>
                   <Link className="btn primary sm" to={`/clients?add=client&ip=${row.ip}`}>Assign to a client</Link>
                   <button type="button" className="btn sm" disabled={reserve.isPending}

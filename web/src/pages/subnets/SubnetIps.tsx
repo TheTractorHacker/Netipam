@@ -8,15 +8,15 @@ import {
   Modal, Field, Select, Textarea, Switch, Badge, Spinner, ErrorNote, useToast, useDebounced, timeAgo,
 } from '../../components/kit';
 
-type ViewMode = 'all' | 'used' | 'available' | 'reserved' | 'deprecated' | 'dhcp';
+type ViewMode = 'all' | 'used' | 'available' | 'seen' | 'reserved' | 'deprecated' | 'dhcp';
 const MAP_MAX = 2048;
 
 const STATUS_LABEL: Record<IpStatus, string> = {
-  available: 'Available', reserved: 'Reserved', dhcp: 'DHCP', deprecated: 'Deprecated',
+  available: 'Available', seen: 'In use (unmanaged)', reserved: 'Reserved', dhcp: 'DHCP', deprecated: 'Deprecated',
   assignedStatic: 'Assigned (static)', assignedDhcp: 'Assigned (DHCP)',
 };
 const STATUS_TONE: Record<IpStatus, 'neutral' | 'ok' | 'warn' | 'bad' | 'info'> = {
-  available: 'neutral', reserved: 'warn', dhcp: 'info', deprecated: 'bad', assignedStatic: 'neutral', assignedDhcp: 'info',
+  available: 'neutral', seen: 'warn', reserved: 'warn', dhcp: 'info', deprecated: 'bad', assignedStatic: 'neutral', assignedDhcp: 'info',
 };
 
 function cellClass(r: IpRow) {
@@ -24,6 +24,7 @@ function cellClass(r: IpRow) {
   switch (r.status) {
     case 'assignedStatic': return 'c-static';
     case 'assignedDhcp': return 'c-dhcpused';
+    case 'seen': return 'c-seen';
     case 'reserved': return 'c-reserved';
     case 'dhcp': return 'c-dhcp';
     case 'deprecated': return 'c-deprecated';
@@ -33,7 +34,7 @@ function cellClass(r: IpRow) {
 const thirdOctet = (cidr: string) => cidr.split('.')[2] ?? '';
 function blockLabel(b: IpBlock) { return `.${thirdOctet(b.cidr)}.x`; }
 function blockTitle(b: IpBlock) {
-  return `${b.cidr}: ${b.used} used of ${b.usable} (${b.online} online, ${b.offline} offline), ${b.reserved} reserved, ${b.free} free`;
+  return `${b.cidr}: ${b.used} used of ${b.usable} (${b.online} online, ${b.offline} offline), ${b.reserved} reserved, ${b.seen ?? 0} unmanaged, ${b.free} free`;
 }
 function blockStyle(b: IpBlock): React.CSSProperties {
   const u = b.usable ? Math.min(1, b.used / b.usable) : 0;
@@ -201,7 +202,7 @@ function StatusCell({ r, tips }: { r: IpRow; tips: boolean }) {
   return (
     <span className="subnets-status">
       <span className={'dot ' + (assigned ? (r.online ? 'on' : 'down') : '')} title={assigned && tips ? rowTooltip(r) : undefined}
-        style={!assigned ? { background: r.status === 'reserved' ? 'var(--warn)' : r.status === 'deprecated' ? 'var(--bad)' : r.status === 'dhcp' ? 'var(--info)' : undefined } : undefined} />
+        style={!assigned ? { background: r.status === 'reserved' || r.status === 'seen' ? 'var(--warn)' : r.status === 'deprecated' ? 'var(--bad)' : r.status === 'dhcp' ? 'var(--info)' : undefined } : undefined} />
       <Badge tone={STATUS_TONE[r.status]}>{STATUS_LABEL[r.status]}</Badge>
     </span>
   );
@@ -270,6 +271,18 @@ function IpDetail({ subnetId, row, canEdit, tips, onClose }: { subnetId: number;
             <div><Link to={`/devices?q=${encodeURIComponent(d.name)}`} className="small">Find in {d.isDevice ? 'devices' : 'clients'}</Link></div>
           </section>
         ))}
+        {!row.isUsed && row.observation && (
+          <section className="subnets-dev">
+            <div className="strong">Something answers here, but no device record uses this address</div>
+            <dl>
+              <dt>Host name</dt><dd>{row.observation.hostname ?? '—'}</dd>
+              <dt>MAC</dt><dd className="mono">{row.observation.mac ?? '—'}</dd>
+              <dt>Open ports</dt><dd>{row.observation.ports.length ? row.observation.ports.join(', ') : '—'}</dd>
+              <dt>Last seen</dt><dd>{absRel(row.observation.lastSeenUtc)}</dd>
+            </dl>
+            {canEdit && <div><Link className="btn primary sm" to={`/clients?add=client&ip=${row.ip}`}>Add as client</Link></div>}
+          </section>
+        )}
         {!row.isUsed && (canEdit ? (
           <ReservationForm subnetId={subnetId} row={row} onClose={onClose} />
         ) : (
@@ -314,6 +327,7 @@ export default function SubnetIpsPage() {
       switch (view) {
         case 'used': if (!r.isUsed) return false; break;
         case 'available': if (r.isUsed || r.status !== 'available') return false; break;
+        case 'seen': if (r.isUsed || r.status !== 'seen') return false; break;
         case 'reserved': if (r.isUsed || r.status !== 'reserved') return false; break;
         case 'deprecated': if (r.isUsed || r.status !== 'deprecated') return false; break;
         case 'dhcp': if (!(r.status === 'dhcp' || (r.isUsed && r.inDhcp))) return false; break;
@@ -367,7 +381,7 @@ export default function SubnetIpsPage() {
     >{lastOctet(r.ip)}</button>
   );
   const used = rows.filter((r) => r.isUsed).length;
-  const pct = rows.length ? (used * 100) / rows.length : 0;
+  const pct = rows.length ? ((used + rows.filter((r) => r.status === 'seen').length) * 100) / rows.length : 0;
   const selRow = sel ? rows.find((r) => r.ip === sel) ?? null : null;
   const tips = options.showTooltips;
 
@@ -394,6 +408,7 @@ export default function SubnetIpsPage() {
           <div className="stats">
             <Stat label="Usable IPs" value={blocks.reduce((a, b) => a + b.usable, 0)} />
             <Stat label="Used" value={blocks.reduce((a, b) => a + b.used, 0)} tone="info" />
+            {blocks.some((b) => (b.seen ?? 0) > 0) && <Stat label="Unmanaged" value={blocks.reduce((a, b) => a + (b.seen ?? 0), 0)} tone="warn" />}
             <Stat label="Free" value={blocks.reduce((a, b) => a + b.free, 0)} />
             <Stat label="Offline" value={blocks.reduce((a, b) => a + b.offline, 0)} tone="bad" />
           </div>
@@ -423,14 +438,15 @@ export default function SubnetIpsPage() {
           <div className="stats">
             <Stat label="Usable IPs" value={rows.length} />
             <Stat label="Used" value={used} tone="info" />
-            <Stat label="Free" value={rows.length - used} />
+            {rows.some((r) => r.status === 'seen') && <Stat label="Unmanaged" value={rows.filter((r) => r.status === 'seen').length} tone="warn" />}
+            <Stat label="Free" value={rows.filter((r) => !r.isUsed && (r.status === 'available' || r.status === 'dhcp')).length} />
             <Stat label="Offline" value={rows.filter((r) => r.isUsed && !r.online).length} tone="bad" />
           </div>
 
           <div className="subnets-filters">
             <input className="search" aria-label="Search IPs" placeholder="Search IP, name, hostname, MAC, connection…" value={q} onChange={(e) => setQ(e.target.value)} />
             <Select aria-label="View" value={view} onChange={(e) => setView(e.target.value as ViewMode)}>
-              <option value="all">All</option><option value="used">Used</option><option value="available">Available</option>
+              <option value="all">All</option><option value="used">Used</option><option value="available">Available</option><option value="seen">In use (unmanaged)</option>
               <option value="reserved">Reserved</option><option value="deprecated">Deprecated</option><option value="dhcp">DHCP</option>
             </Select>
             <Switch checked={showOnline} onChange={setShowOnline} label="Online" />
@@ -445,7 +461,7 @@ export default function SubnetIpsPage() {
           {map ? (
             <div className="card">
               <div className="subnets-legend">
-                {([['c-static', 'Static'], ['c-dhcpused', 'DHCP lease'], ['c-offline', 'Assigned, offline'], ['c-reserved', 'Reserved'],
+                {([['c-static', 'Static'], ['c-dhcpused', 'DHCP lease'], ['c-offline', 'Assigned, offline'], ['c-seen', 'In use (unmanaged)'], ['c-reserved', 'Reserved'],
                   ['c-dhcp', 'DHCP pool'], ['c-deprecated', 'Deprecated'], ['c-free', 'Free']] as const).map(([c, l]) => (
                   <span key={c}><i className={`subnets-sw ${c}`} />{l}</span>
                 ))}

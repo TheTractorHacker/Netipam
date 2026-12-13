@@ -9,6 +9,8 @@ namespace Netipam.Api;
 public sealed class SubnetsApi : IApiModule
 {
     private const int MaxUsableToRender = 8192;
+    /// <summary>An address a scan saw answering counts as occupied for this long.</summary>
+    private const int ObservationDays = 30;
 
     private static readonly Regex FirstIPv4Regex =
         new(@"\b(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)\b", RegexOptions.Compiled);
@@ -47,7 +49,11 @@ public sealed class SubnetsApi : IApiModule
             var assignments = await db.IpAssignments.AsNoTracking()
                 .Select(a => new { a.SubnetId, a.IpAddress }).ToListAsync(ct);
 
+            var seenSince = DateTime.UtcNow.AddDays(-ObservationDays);
+            var observed = await db.IpObservations.AsNoTracking().Where(o => o.LastSeenUtc >= seenSince)
+                .Select(o => o.IpAddress).ToListAsync(ct);
             var used = infos.Keys.ToDictionary(k => k, _ => new HashSet<uint>());
+            var seenBy = infos.Keys.ToDictionary(k => k, _ => new HashSet<uint>());
             var reserved = infos.Keys.ToDictionary(k => k, _ => new HashSet<uint>());
 
             // Membership is derived from IP range (same rule as /subnets/{id}/ips), not Device.SubnetId.
@@ -68,6 +74,13 @@ public sealed class SubnetsApi : IApiModule
                 }
             }
 
+            foreach (var o in observed)
+            {
+                if (!TryIp(o, out var u)) continue;
+                foreach (var (sid, info) in infos)
+                    if (u >= info.NetworkUInt && u <= info.BroadcastUInt && !used[sid].Contains(u)) seenBy[sid].Add(u);
+            }
+
             foreach (var a in assignments)
             {
                 if (!infos.TryGetValue(a.SubnetId, out var info)) continue;
@@ -79,7 +92,7 @@ public sealed class SubnetsApi : IApiModule
             {
                 var hasInfo = infos.TryGetValue(s.Id, out var info);
                 var nextFree = hasInfo
-                    ? FindNextFreeIps(info, s.DhcpRangeStart, s.DhcpRangeEnd, used[s.Id], reserved[s.Id], freeIpCount)
+                    ? FindNextFreeIps(info, s.DhcpRangeStart, s.DhcpRangeEnd, used[s.Id], reserved[s.Id], seenBy[s.Id], freeIpCount)
                     : new List<string>();
                 return new
                 {
@@ -97,6 +110,7 @@ public sealed class SubnetsApi : IApiModule
                     usable = hasInfo ? info.UsableAddresses : (long?)null,
                     total = hasInfo ? info.TotalAddresses : (long?)null,
                     usedIps = used.TryGetValue(s.Id, out var us) ? us.Count : 0,
+                    seenIps = seenBy.TryGetValue(s.Id, out var sn) ? sn.Count : 0,
                     clients = clients.GetValueOrDefault(s.Id),
                     devices = devs.GetValueOrDefault(s.Id),
                     offline = offline.GetValueOrDefault(s.Id),
@@ -261,6 +275,7 @@ public sealed class SubnetsApi : IApiModule
                     var onlineBy = new int[count];
                     var offlineBy = new int[count];
                     var resBy = new int[count];
+                    var seenByBlock = new int[count];
                     // per-IP state: 1 = used, 2 = online, 4 = tracked
                     var state = new Dictionary<uint, byte>();
                     foreach (var d in devs)
@@ -290,6 +305,18 @@ public sealed class SubnetsApi : IApiModule
                         if (bi >= 0 && bi < count) resBy[bi]++;
                     }
 
+                    var sinceB = DateTime.UtcNow.AddDays(-ObservationDays);
+                    var obs = await db.IpObservations.AsNoTracking().Where(o => o.LastSeenUtc >= sinceB)
+                        .Select(o => o.IpAddress).ToListAsync(ct);
+                    var seenSeen = new HashSet<uint>();
+                    foreach (var o in obs)
+                    {
+                        if (!TryIp(o, out var u) || u < info.NetworkUInt || u > info.BroadcastUInt) continue;
+                        if (usedIps.Contains(u) || !seenSeen.Add(u)) continue;
+                        var bi = (int)((u >> 8) - firstBlock);
+                        if (bi >= 0 && bi < count) seenByBlock[bi]++;
+                    }
+
                     blocks = new object[count];
                     for (var i = 0; i < count; i++)
                     {
@@ -305,7 +332,8 @@ public sealed class SubnetsApi : IApiModule
                             online = onlineBy[i],
                             offline = offlineBy[i],
                             reserved = resBy[i],
-                            free = (int)Math.Max(0, usable - usedBy[i] - resBy[i]),
+                            seen = seenByBlock[i],
+                            free = (int)Math.Max(0, usable - usedBy[i] - resBy[i] - seenByBlock[i]),
                         };
                     }
                 }
@@ -330,6 +358,12 @@ public sealed class SubnetsApi : IApiModule
                 if (!TryIp(a.IpAddress, out var u) || u < scopeMin || u > scopeMax) continue;
                 resByIp[u] = a;
             }
+
+            var sinceR = DateTime.UtcNow.AddDays(-ObservationDays);
+            var obsRows = await db.IpObservations.AsNoTracking().Where(o => o.LastSeenUtc >= sinceR).ToListAsync(ct);
+            var obsByIp = new Dictionary<uint, IpObservation>();
+            foreach (var o in obsRows)
+                if (TryIp(o.IpAddress, out var ou) && ou >= scopeMin && ou <= scopeMax) obsByIp[ou] = o;
 
             var byIp = new Dictionary<uint, List<Device>>();
             foreach (var d in devicesWithIp)
@@ -365,11 +399,21 @@ public sealed class SubnetsApi : IApiModule
                         _ => "available",
                     };
                 else status = inDhcp ? "dhcp" : "available";
+                obsByIp.TryGetValue(u, out var seen);
+                // A scan saw something answering here but no device record owns it: occupied, not free.
+                if (seen is not null && (status == "available" || status == "dhcp")) status = "seen";
 
                 return new
                 {
                     ip = IpCidr.UIntToIPv4(u),
                     status,
+                    observation = seen is null ? null : new
+                    {
+                        seen.Hostname,
+                        mac = seen.MacAddress,
+                        ports = string.IsNullOrEmpty(seen.OpenPorts) ? Array.Empty<int>() : seen.OpenPorts.Split(',').Select(x => int.TryParse(x, out var pn) ? pn : 0).Where(x => x > 0).ToArray(),
+                        lastSeenUtc = Utc(seen.LastSeenUtc),
+                    },
                     isUsed,
                     inDhcp,
                     online = isUsed && online,
@@ -611,7 +655,7 @@ public sealed class SubnetsApi : IApiModule
     }
 
     private static List<string> FindNextFreeIps(IpCidr.CidrInfo info, string? dhcpStart, string? dhcpEnd,
-        HashSet<uint> usedSet, HashSet<uint> reservedSet, int count)
+        HashSet<uint> usedSet, HashSet<uint> reservedSet, HashSet<uint> seenSet, int count)
     {
         var results = new List<string>();
         if (string.IsNullOrWhiteSpace(info.FirstUsable) || string.IsNullOrWhiteSpace(info.LastUsable)) return results;
@@ -624,7 +668,7 @@ public sealed class SubnetsApi : IApiModule
 
         for (var ip = start; ip <= end && results.Count < count; ip++)
         {
-            if (usedSet.Contains(ip) || reservedSet.Contains(ip)) { if (ip == uint.MaxValue) break; continue; }
+            if (usedSet.Contains(ip) || reservedSet.Contains(ip) || seenSet.Contains(ip)) { if (ip == uint.MaxValue) break; continue; }
             if (hasStart && hasEnd && ip >= ds && ip <= de) { if (ip == uint.MaxValue) break; continue; }
             results.Add(IpCidr.UIntToIPv4(ip));
             if (ip == uint.MaxValue) break;
