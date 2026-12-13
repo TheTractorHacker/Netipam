@@ -187,7 +187,7 @@ public sealed class SubnetsApi : IApiModule
         }).RequireAuthorization("CanEdit");
 
         // ---------- IPs of a subnet ----------
-        api.MapGet("/subnets/{id:int}/ips", async (int id, string? block, AppDbContext db, AppSettingsService settings, CancellationToken ct) =>
+        api.MapGet("/subnets/{id:int}/ips", async (int id, string? block, System.Security.Claims.ClaimsPrincipal user, AppDbContext db, AppSettingsService settings, CancellationToken ct) =>
         {
             var subnet = await db.Subnets.AsNoTracking().FirstOrDefaultAsync(s => s.Id == id, ct);
             if (subnet is null) return Results.NotFound(new { error = "Subnet not found." });
@@ -359,6 +359,7 @@ public sealed class SubnetsApi : IApiModule
                 resByIp[u] = a;
             }
 
+            var canSeeScan = user.IsInRole("Admin") || user.IsInRole("Editor");
             var sinceR = DateTime.UtcNow.AddDays(-ObservationDays);
             var obsRows = await db.IpObservations.AsNoTracking().Where(o => o.LastSeenUtc >= sinceR).ToListAsync(ct);
             var obsByIp = new Dictionary<uint, IpObservation>();
@@ -407,11 +408,13 @@ public sealed class SubnetsApi : IApiModule
                 {
                     ip = IpCidr.UIntToIPv4(u),
                     status,
+                    // Scan details (hostname, MAC, open ports) are reconnaissance data: same gate as /scans.
+                    // Viewers only learn that the address is occupied and when it was last seen.
                     observation = seen is null ? null : new
                     {
-                        seen.Hostname,
-                        mac = seen.MacAddress,
-                        ports = string.IsNullOrEmpty(seen.OpenPorts) ? Array.Empty<int>() : seen.OpenPorts.Split(',').Select(x => int.TryParse(x, out var pn) ? pn : 0).Where(x => x > 0).ToArray(),
+                        Hostname = canSeeScan ? seen.Hostname : null,
+                        mac = canSeeScan ? seen.MacAddress : null,
+                        ports = !canSeeScan || string.IsNullOrEmpty(seen.OpenPorts) ? Array.Empty<int>() : seen.OpenPorts.Split(',').Select(x => int.TryParse(x, out var pn) ? pn : 0).Where(x => x > 0).ToArray(),
                         lastSeenUtc = Utc(seen.LastSeenUtc),
                     },
                     isUsed,
