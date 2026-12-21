@@ -5,6 +5,15 @@ namespace Netipam.Helpers;
 
 public static class IpHistoryHelper
 {
+    /// <summary>Records history for devices that are already saved (they need their Id), then saves.</summary>
+    public static async Task TrackAndSaveAsync(AppDbContext db, IEnumerable<Device> devices, string source, CancellationToken ct = default)
+    {
+        var now = DateTime.UtcNow;
+        foreach (var d in devices.Distinct())
+            await TrackIpChangeAsync(db, d, source, now, ct);
+        await db.SaveChangesAsync(ct);
+    }
+
     public static async Task TrackIpChangeAsync(
         AppDbContext db,
         Device device,
@@ -14,7 +23,14 @@ public static class IpHistoryHelper
     {
         var ip = device.IpAddress?.Trim();
         if (string.IsNullOrWhiteSpace(ip))
+        {
+            // IP cleared: close whatever is still open.
+            var open = await db.DeviceIpHistories
+                .Where(h => h.DeviceId == device.Id && h.LastSeenUtc == null)
+                .ToListAsync(ct);
+            foreach (var h in open) h.LastSeenUtc = nowUtc;
             return;
+        }
 
         var port = (DisplayFormat.UsesPort(device.MonitorMode) || DisplayFormat.UsesHttp(device.MonitorMode))
             ? device.MonitorPort

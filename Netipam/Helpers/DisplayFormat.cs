@@ -1,4 +1,3 @@
-using MudBlazor;
 using Netipam.Data;
 
 namespace Netipam.Helpers;
@@ -31,15 +30,16 @@ public static class DisplayFormat
         return string.IsNullOrWhiteSpace(fallback) ? null : fallback.Trim();
     }
 
-    public static Color GetWifiColor(string? detail)
+    /// <summary>Band hint for a WiFi connection detail: "warn" (2.4 GHz), "ok" (6 GHz), "info" (other), null if unknown.</summary>
+    public static string? GetWifiTone(string? detail)
     {
         if (string.IsNullOrWhiteSpace(detail))
-            return Color.Default;
+            return null;
 
         var d = detail.ToLowerInvariant();
-        if (d.Contains("2.4") || d.Contains("2g")) return Color.Warning;
-        if (d.Contains("6") || d.Contains("6g")) return Color.Success;
-        return Color.Info;
+        if (d.Contains("2.4") || d.Contains("2g")) return "warn";
+        if (d.Contains("6") || d.Contains("6g")) return "ok";
+        return "info";
     }
 
     public static string GetConnTooltip(Device d)

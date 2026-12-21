@@ -227,7 +227,8 @@ END $$;", ct);
             Id = Id,
             Name = Name,
             Description = Description,
-            Icon = Icon,
+            // Only icons the app offers are kept; anything else (old, edited or hostile SVG markup) is dropped.
+            Icon = Netipam.Helpers.IconOptions.IsKnown(Icon) ? Icon : null,
             IsDevice = IsDevice,
             IsHost = IsHost
         };

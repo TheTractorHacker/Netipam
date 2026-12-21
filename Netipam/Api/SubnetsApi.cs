@@ -1,4 +1,3 @@
-using System.Text.RegularExpressions;
 using Microsoft.EntityFrameworkCore;
 using Netipam.Data;
 using Netipam.Helpers;
@@ -9,11 +8,8 @@ namespace Netipam.Api;
 public sealed class SubnetsApi : IApiModule
 {
     private const int MaxUsableToRender = 8192;
-    /// <summary>An address a scan saw answering counts as occupied for this long.</summary>
-    private const int ObservationDays = 30;
-
-    private static readonly Regex FirstIPv4Regex =
-        new(@"\b(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)\b", RegexOptions.Compiled);
+    /// <summary>Above this a subnet is browsed as /24 blocks (matches the dashboard strip and the scanner).</summary>
+    private const int LargeSubnetUsable = 1024;
 
     public sealed record SubnetInput(string? Name, string? Cidr, string? Description, string? DhcpRangeStart,
         string? DhcpRangeEnd, string? Dns1, string? Dns2, int? VlanId);
@@ -47,26 +43,22 @@ public sealed class SubnetsApi : IApiModule
                 .ToListAsync(ct);
 
             var assignments = await db.IpAssignments.AsNoTracking()
-                .Select(a => new { a.SubnetId, a.IpAddress }).ToListAsync(ct);
+                .Select(a => new { a.SubnetId, a.IpAddress, a.Status }).ToListAsync(ct);
 
-            var seenSince = DateTime.UtcNow.AddDays(-ObservationDays);
-            var observed = await db.IpObservations.AsNoTracking().Where(o => o.LastSeenUtc >= seenSince)
-                .Select(o => o.IpAddress).ToListAsync(ct);
-            var used = infos.Keys.ToDictionary(k => k, _ => new HashSet<uint>());
-            var seenBy = infos.Keys.ToDictionary(k => k, _ => new HashSet<uint>());
-            var reserved = infos.Keys.ToDictionary(k => k, _ => new HashSet<uint>());
+            var seenIps = await SubnetOccupancy.SeenIpsAsync(db, ct);
 
             // Membership is derived from IP range (same rule as /subnets/{id}/ips), not Device.SubnetId.
             var clients = new Dictionary<int, int>();
             var devs = new Dictionary<int, int>();
             var offline = new Dictionary<int, int>();
+            var deviceIps = infos.Keys.ToDictionary(k => k, _ => new List<uint>());
             foreach (var d in devices)
             {
                 if (!TryIp(d.IpAddress, out var u)) continue;
                 foreach (var (sid, info) in infos)
                 {
-                    if (u < info.NetworkUInt || u > info.BroadcastUInt) continue;
-                    used[sid].Add(u);
+                    if (!SubnetOccupancy.InRange(info, u)) continue;
+                    deviceIps[sid].Add(u);
                     var bucket = d.IsDevice ? devs : clients;
                     bucket[sid] = bucket.GetValueOrDefault(sid) + 1;
                     if (d.IsStatusTracked && !d.IsOnline && !d.IgnoreOffline)
@@ -74,25 +66,20 @@ public sealed class SubnetsApi : IApiModule
                 }
             }
 
-            foreach (var o in observed)
-            {
-                if (!TryIp(o, out var u)) continue;
-                foreach (var (sid, info) in infos)
-                    if (u >= info.NetworkUInt && u <= info.BroadcastUInt && !used[sid].Contains(u)) seenBy[sid].Add(u);
-            }
-
-            foreach (var a in assignments)
-            {
-                if (!infos.TryGetValue(a.SubnetId, out var info)) continue;
-                if (!TryIp(a.IpAddress, out var u) || u < info.NetworkUInt || u > info.BroadcastUInt) continue;
-                reserved[a.SubnetId].Add(u);
-            }
+            // "Next free" skips every reservation; the counts skip only those that hold the address.
+            var markedIps = assignments.GroupBy(a => a.SubnetId)
+                .ToDictionary(g => g.Key, g => SubnetOccupancy.ParseAll(g.Select(a => a.IpAddress)).ToHashSet());
+            var reservedIps = assignments.Where(a => SubnetOccupancy.Holds(a.Status)).GroupBy(a => a.SubnetId)
+                .ToDictionary(g => g.Key, g => SubnetOccupancy.ParseAll(g.Select(a => a.IpAddress)));
+            var counts = infos.ToDictionary(kv => kv.Key, kv => SubnetOccupancy.Classify(
+                kv.Value, deviceIps[kv.Key], seenIps, reservedIps.GetValueOrDefault(kv.Key) ?? new()));
 
             var items = subnets.Select(s =>
             {
                 var hasInfo = infos.TryGetValue(s.Id, out var info);
-                var nextFree = hasInfo
-                    ? FindNextFreeIps(info, s.DhcpRangeStart, s.DhcpRangeEnd, used[s.Id], reserved[s.Id], seenBy[s.Id], freeIpCount)
+                var c = counts.GetValueOrDefault(s.Id);
+                var nextFree = c is not null
+                    ? FindNextFreeIps(info, s.DhcpRangeStart, s.DhcpRangeEnd, c.Used, markedIps.GetValueOrDefault(s.Id) ?? new(), c.Seen, freeIpCount)
                     : new List<string>();
                 return new
                 {
@@ -109,8 +96,10 @@ public sealed class SubnetsApi : IApiModule
                     usableRange = hasInfo ? UsableRange(info) : null,
                     usable = hasInfo ? info.UsableAddresses : (long?)null,
                     total = hasInfo ? info.TotalAddresses : (long?)null,
-                    usedIps = used.TryGetValue(s.Id, out var us) ? us.Count : 0,
-                    seenIps = seenBy.TryGetValue(s.Id, out var sn) ? sn.Count : 0,
+                    usedIps = c?.Used.Count ?? 0,
+                    seenIps = c?.Seen.Count ?? 0,
+                    reservedIps = c?.Reserved.Count ?? 0,
+                    freeIps = c?.Free,
                     clients = clients.GetValueOrDefault(s.Id),
                     devices = devs.GetValueOrDefault(s.Id),
                     offline = offline.GetValueOrDefault(s.Id),
@@ -210,7 +199,7 @@ public sealed class SubnetsApi : IApiModule
             if (error is not null)
                 return Results.Ok(new { subnet = header, error, rows = Array.Empty<object>(), options = opts, usableRange = (string?)null });
 
-            var large = info.UsableAddresses > MaxUsableToRender;
+            var large = info.UsableAddresses > LargeSubnetUsable;
             var selected = new List<IpCidr.CidrInfo>(); // selected blocks, sorted by IP
             var blockText = (string?)null;
             string[]? selectedBlocks = null;
@@ -266,64 +255,58 @@ public sealed class SubnetsApi : IApiModule
                 {
                     var devs = await db.Devices.AsNoTracking()
                         .Where(d => d.IpAddress != null && d.IpAddress != "")
-                        .Select(d => new { d.IpAddress, d.IsOnline, d.IsStatusTracked })
+                        .Select(d => new { d.IpAddress, d.IsOnline, d.IsStatusTracked, d.IgnoreOffline })
                         .ToListAsync(ct);
-                    var res = await db.IpAssignments.AsNoTracking().Where(a => a.SubnetId == id)
+                    var res = await db.IpAssignments.AsNoTracking()
+                        .Where(a => a.SubnetId == id && a.Status != IpReservationStatus.Dhcp)
                         .Select(a => a.IpAddress).ToListAsync(ct);
 
                     var usedBy = new int[count];
+                    var usedUsableBy = new int[count];
                     var onlineBy = new int[count];
                     var offlineBy = new int[count];
                     var resBy = new int[count];
                     var seenByBlock = new int[count];
-                    // per-IP state: 1 = used, 2 = online, 4 = tracked
+                    // per used IP: 1 = online, 2 = counts as offline
                     var state = new Dictionary<uint, byte>();
                     foreach (var d in devs)
                     {
-                        if (!TryIp(d.IpAddress, out var u) || u < info.NetworkUInt || u > info.BroadcastUInt) continue;
+                        if (!TryIp(d.IpAddress, out var u) || !SubnetOccupancy.InRange(info, u)) continue;
                         state.TryGetValue(u, out var st);
-                        st |= 1;
-                        if (d.IsStatusTracked) st |= 4;
-                        if (d.IsStatusTracked && d.IsOnline) st |= 2;
+                        if (d.IsStatusTracked && d.IsOnline) st |= 1;
+                        if (d.IsStatusTracked && !d.IsOnline && !d.IgnoreOffline) st |= 2;
                         state[u] = st;
                     }
-                    var usedIps = state.Keys.ToHashSet();
+
+                    var counted = SubnetOccupancy.Classify(info, state.Keys,
+                        await SubnetOccupancy.SeenIpsAsync(db, ct), SubnetOccupancy.ParseAll(res));
+                    int BlockOf(uint u) => (int)((u >> 8) - firstBlock);
                     foreach (var (u, st) in state)
                     {
-                        var bi = (int)((u >> 8) - firstBlock);
+                        var bi = BlockOf(u);
                         if (bi < 0 || bi >= count) continue;
                         usedBy[bi]++;
-                        if ((st & 2) != 0) onlineBy[bi]++;
-                        else if ((st & 4) != 0) offlineBy[bi]++;
+                        if (SubnetOccupancy.IsUsable(info, u)) usedUsableBy[bi]++;
+                        if ((st & 1) != 0) onlineBy[bi]++;
+                        else if ((st & 2) != 0) offlineBy[bi]++;
                     }
-                    var resSeen = new HashSet<uint>();
-                    foreach (var r in res)
-                    {
-                        if (!TryIp(r, out var u) || u < info.NetworkUInt || u > info.BroadcastUInt) continue;
-                        if (usedIps.Contains(u) || !resSeen.Add(u)) continue;
-                        var bi = (int)((u >> 8) - firstBlock);
-                        if (bi >= 0 && bi < count) resBy[bi]++;
-                    }
-
-                    var sinceB = DateTime.UtcNow.AddDays(-ObservationDays);
-                    var obs = await db.IpObservations.AsNoTracking().Where(o => o.LastSeenUtc >= sinceB)
-                        .Select(o => o.IpAddress).ToListAsync(ct);
-                    var seenSeen = new HashSet<uint>();
-                    foreach (var o in obs)
-                    {
-                        if (!TryIp(o, out var u) || u < info.NetworkUInt || u > info.BroadcastUInt) continue;
-                        if (usedIps.Contains(u) || !seenSeen.Add(u)) continue;
-                        var bi = (int)((u >> 8) - firstBlock);
-                        if (bi >= 0 && bi < count) seenByBlock[bi]++;
-                    }
+                    foreach (var u in counted.Seen)
+                        if (BlockOf(u) is var bi && bi >= 0 && bi < count) seenByBlock[bi]++;
+                    foreach (var u in counted.Reserved)
+                        if (BlockOf(u) is var bi && bi >= 0 && bi < count) resBy[bi]++;
 
                     blocks = new object[count];
                     for (var i = 0; i < count; i++)
                     {
                         var bs = Math.Max(info.NetworkUInt, (uint)((firstBlock + (uint)i) << 8));
                         var be = Math.Min(info.BroadcastUInt, (uint)(((firstBlock + (uint)i) << 8) | 255));
+                        // Only the parent subnet's network and broadcast are unusable; a block's .0/.255 are ordinary hosts.
                         long usable = (long)be - bs + 1;
-                        if (usable > 2) usable -= 2; // network + broadcast of the block
+                        if (info.PrefixLength < 31)
+                        {
+                            if (bs == info.NetworkUInt) usable--;
+                            if (be == info.BroadcastUInt) usable--;
+                        }
                         blocks[i] = new
                         {
                             cidr = $"{IpCidr.UIntToIPv4(bs)}/24",
@@ -333,7 +316,7 @@ public sealed class SubnetsApi : IApiModule
                             offline = offlineBy[i],
                             reserved = resBy[i],
                             seen = seenByBlock[i],
-                            free = (int)Math.Max(0, usable - usedBy[i] - resBy[i] - seenByBlock[i]),
+                            free = (int)Math.Max(0, usable - usedUsableBy[i] - resBy[i] - seenByBlock[i]),
                         };
                     }
                 }
@@ -360,7 +343,7 @@ public sealed class SubnetsApi : IApiModule
             }
 
             var canSeeScan = user.IsInRole("Admin") || user.IsInRole("Editor");
-            var sinceR = DateTime.UtcNow.AddDays(-ObservationDays);
+            var sinceR = DateTime.UtcNow.AddDays(-SubnetOccupancy.ObservationDays);
             var obsRows = await db.IpObservations.AsNoTracking().Where(o => o.LastSeenUtc >= sinceR).ToListAsync(ct);
             var obsByIp = new Dictionary<uint, IpObservation>();
             foreach (var o in obsRows)
@@ -379,7 +362,7 @@ public sealed class SubnetsApi : IApiModule
                           & IpCidr.TryParseIPv4(subnet.DhcpRangeEnd ?? "", out var de, out _);
             if (hasDhcp) { dMin = Math.Min(ds, de); dMax = Math.Max(ds, de); }
 
-            var rowIps = selected.Count > 0 ? selected.SelectMany(GetUsableIps).ToList() : GetUsableIps(info);
+            var rowIps = selected.Count > 0 ? selected.SelectMany(b => BlockIps(info, b)).ToList() : GetUsableIps(info);
             var rows = rowIps.Select(u =>
             {
                 byIp.TryGetValue(u, out var devs);
@@ -450,9 +433,9 @@ public sealed class SubnetsApi : IApiModule
                 };
             }).ToList();
 
-            return Results.Ok(new { subnet = header, error = (string?)null, rows, options = opts, usableRange = selected.Count > 1
+            return Results.Ok(new { subnet = header, error = (string?)null, rows, options = opts, usableRange = selected.Count > 0
                     ? (rowIps.Count > 0 ? $"{IpCidr.UIntToIPv4(rowIps[0])} – {IpCidr.UIntToIPv4(rowIps[^1])}" : "—")
-                    : UsableRange(selected.Count == 1 ? selected[0] : info),
+                    : UsableRange(info),
                 large, block = blockText, selectedBlocks, blocks });
         });
 
@@ -530,6 +513,17 @@ public sealed class SubnetsApi : IApiModule
 
     private static async Task<string?> NormalizeAsync(SubnetInput input, Subnet entity, int? selfId, AppDbContext db, CancellationToken ct)
     {
+        var others = await db.Subnets.AsNoTracking()
+            .Where(s => selfId == null || s.Id != selfId)
+            .ToListAsync(ct);
+        return Normalize(input, entity, others);
+    }
+
+    /// <summary>
+    /// Validates input and, only when it is valid, writes it to the entity. Shared with the UniFi subnet import.
+    /// </summary>
+    internal static string? Normalize(SubnetInput input, Subnet entity, IEnumerable<Subnet> others)
+    {
         var name = (input.Name ?? "").Trim();
         if (name.Length == 0) return "Name is required.";
         if (name.Length > 200) return "Name must be 200 characters or fewer.";
@@ -556,15 +550,12 @@ public sealed class SubnetsApi : IApiModule
             if (ds > de) return "DHCP start must not be after DHCP end.";
         }
 
-        var dns1 = Blank(input.Dns1);
-        var dns2 = Blank(input.Dns2);
-        if (dns1 is not null && !IpCidr.TryParseIPv4(dns1, out _, out _)) return "DNS 1 is not a valid IPv4 address.";
-        if (dns2 is not null && !IpCidr.TryParseIPv4(dns2, out _, out _)) return "DNS 2 is not a valid IPv4 address.";
+        var dns1 = Dns(input.Dns1);
+        var dns2 = Dns(input.Dns2);
+        if (dns1 is not null && dns1 != "Auto" && !IpCidr.TryParseIPv4(dns1, out _, out _)) return "DNS 1 is not a valid IPv4 address or \"Auto\".";
+        if (dns2 is not null && dns2 != "Auto" && !IpCidr.TryParseIPv4(dns2, out _, out _)) return "DNS 2 is not a valid IPv4 address or \"Auto\".";
 
         // Overlap / duplicate check against all other subnets.
-        var others = await db.Subnets.AsNoTracking()
-            .Where(s => selfId == null || s.Id != selfId)
-            .Select(s => new { s.Name, s.Cidr }).ToListAsync(ct);
         foreach (var o in others)
         {
             if (string.IsNullOrWhiteSpace(o.Cidr) || !IpCidr.TryParseIPv4Cidr(o.Cidr, out var oi, out _)) continue;
@@ -583,6 +574,9 @@ public sealed class SubnetsApi : IApiModule
         return null;
     }
 
+    private static string? Dns(string? s)
+        => Blank(s) is { } v && v.Equals("Auto", StringComparison.OrdinalIgnoreCase) ? "Auto" : Blank(s);
+
     private static string? Blank(string? s) => string.IsNullOrWhiteSpace(s) ? null : s.Trim();
 
     private static async Task<IResult?> TrySaveAsync(AppDbContext db, CancellationToken ct)
@@ -595,7 +589,7 @@ public sealed class SubnetsApi : IApiModule
     }
 
     /// <summary>Re-derives Device.SubnetId from IP range membership after subnets change.</summary>
-    private static async Task ResyncDeviceSubnetsAsync(AppDbContext db, CancellationToken ct)
+    internal static async Task ResyncDeviceSubnetsAsync(AppDbContext db, CancellationToken ct)
     {
         db.ChangeTracker.Clear();
         var ranges = new List<(int Id, IpCidr.CidrInfo Info)>();
@@ -625,12 +619,13 @@ public sealed class SubnetsApi : IApiModule
         return DisplayFormat.TryBuildAccessLink(raw, out var href) ? href : null;
     }
 
-    private static bool TryIp(string? text, out uint value)
+    private static bool TryIp(string? text, out uint value) => SubnetOccupancy.TryIp(text, out value);
+
+    /// <summary>Addresses of a selected block: everything in it except the parent subnet's network and broadcast.</summary>
+    private static IEnumerable<uint> BlockIps(IpCidr.CidrInfo parent, IpCidr.CidrInfo block)
     {
-        value = 0;
-        if (string.IsNullOrWhiteSpace(text)) return false;
-        var m = FirstIPv4Regex.Match(text);
-        return m.Success && IpCidr.TryParseIPv4(m.Value, out value, out _);
+        for (var ip = (ulong)block.NetworkUInt; ip <= block.BroadcastUInt; ip++)
+            if (SubnetOccupancy.IsUsable(parent, (uint)ip)) yield return (uint)ip;
     }
 
     private static string UsableRange(IpCidr.CidrInfo info)

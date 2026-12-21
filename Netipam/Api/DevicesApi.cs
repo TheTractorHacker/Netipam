@@ -1,7 +1,6 @@
 using System.Globalization;
 using System.Security.Claims;
 using Microsoft.EntityFrameworkCore;
-using MudBlazor;
 using Netipam.Data;
 using Netipam.Helpers;
 using Netipam.Services;
@@ -180,6 +179,8 @@ public sealed class DevicesApi : IApiModule
             var userId = user.FindFirstValue(ClaimTypes.NameIdentifier);
             if (string.IsNullOrWhiteSpace(userId)) return Results.BadRequest(new { error = "No user." });
 
+            if (req.Columns?.Any(c => c is null) == true)
+                return Results.BadRequest(new { error = "Column entry is invalid." });
             if ((req.Columns ?? new()).Any(c => c.Key is not null && (c.Key.Trim().Length > 64 || c.Key.Any(char.IsControl))))
                 return Results.BadRequest(new { error = "Column key is invalid or too long (max 64)." });
 
@@ -221,13 +222,7 @@ public sealed class DevicesApi : IApiModule
         string? wifiTone = null;
         if (isWifi)
         {
-            wifiTone = DisplayFormat.GetWifiColor(connDetail) switch
-            {
-                Color.Warning => "warn",
-                Color.Success => "ok",
-                Color.Info => "info",
-                _ => null
-            };
+            wifiTone = DisplayFormat.GetWifiTone(connDetail);
         }
 
         string? ipDisplay = null, ipTip = null;
@@ -379,6 +374,14 @@ public sealed class DevicesApi : IApiModule
                 return Invalid("rackUSize", "U size must be 1-10.");
         }
 
+        // Rack placement: only checked when it changes, so older records can still be saved.
+        if (i.RackId is int rackId
+            && (isNew || d.RackId != rackId || d.RackUPosition != i.RackUPosition || d.RackUSize != i.RackUSize))
+        {
+            if (await DeviceRules.CheckPlacementAsync(db, rackId, i.RackUPosition, i.RackUSize, d.Id, ct) is { } bad)
+                return Invalid(bad.Field, bad.Error);
+        }
+
         // Source date (Month-Year only)
         DateOnly? sourceDate = null;
         if (!string.IsNullOrWhiteSpace(i.SourceDate))
@@ -387,16 +390,25 @@ public sealed class DevicesApi : IApiModule
             sourceDate = sd;
         }
 
-        // MAC is a unique index: empty must be null, duplicates need a friendly message
-        var mac = TrimOrNull(i.MacAddress);
-        if (mac is not null)
+        // IP and MAC are validated only when changed: a record that already holds a bad value must still save.
+        var ip = TrimOrNull(i.IpAddress);
+        if (ip is not null && (isNew || !string.Equals(ip, d.IpAddress?.Trim(), StringComparison.Ordinal)))
         {
-            var lower = mac.ToLower();
-            var clash = await db.Devices.AsNoTracking()
-                .Where(x => x.MacAddress != null && x.MacAddress.ToLower() == lower && x.Id != d.Id)
-                .Select(x => x.Name).FirstOrDefaultAsync(ct);
-            if (clash is not null) return Invalid("macAddress", $"MAC address already used by '{clash}'.");
+            var (canonical, ipError) = await DeviceRules.CheckIpAsync(db, ip, d.Id, ct);
+            if (ipError is not null) return Invalid("ipAddress", ipError);
+            ip = canonical;
         }
+
+        var mac = TrimOrNull(i.MacAddress);
+        if (mac is not null && (isNew || !string.Equals(mac, d.MacAddress?.Trim(), StringComparison.OrdinalIgnoreCase)))
+        {
+            var canonical = DeviceRules.CanonicalMac(mac);
+            if (canonical is null) return Invalid("macAddress", "Enter a MAC address such as aa:bb:cc:dd:ee:ff.");
+            if (await DeviceRules.MacOwnerAsync(db, canonical, d.Id, ct) is { } owner)
+                return Invalid("macAddress", $"MAC address already used by '{owner}'.");
+            mac = canonical;
+        }
+        else if (mac is not null) mac = d.MacAddress;
 
         // Relationship guards (cannot host/route through yourself)
         var hostId = i.HostDeviceId;
@@ -442,7 +454,7 @@ public sealed class DevicesApi : IApiModule
         d.IsCritical = i.IsCritical;
         d.AssetNumber = TrimOrNull(i.AssetNumber);
         d.Hostname = TrimOrNull(i.Hostname);
-        d.IpAddress = TrimOrNull(i.IpAddress);
+        d.IpAddress = ip;
         d.MacAddress = mac;
         d.IsStatusTracked = i.IsStatusTracked;
         d.IgnoreOffline = i.IgnoreOffline;
@@ -504,7 +516,7 @@ public sealed class DevicesApi : IApiModule
     private static async Task<int?> ResolveSubnetIdForIpAsync(AppDbContext db, string? ip, CancellationToken ct)
     {
         if (string.IsNullOrWhiteSpace(ip)) return null;
-        if (!IpCidr.TryParseIPv4(ip.Trim(), out var ipUInt, out _)) return null;
+        if (!SubnetOccupancy.TryIp(ip, out var ipUInt)) return null;
 
         var subnets = await db.Subnets.AsNoTracking().Select(s => new { s.Id, s.Cidr }).ToListAsync(ct);
         foreach (var s in subnets)

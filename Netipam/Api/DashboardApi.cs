@@ -77,23 +77,35 @@ public sealed partial class DashboardApi : IApiModule
             var rows = await db.Devices.AsNoTracking()
                 .Select(d => new
                 {
-                    d.SubnetId, d.IsOnline, d.IsStatusTracked, d.IgnoreOffline,
+                    d.IpAddress, d.IsOnline, d.IsStatusTracked, d.IgnoreOffline,
                     IsDevice = d.ClientType != null && d.ClientType.IsDevice,
                     Wired = d.ConnectionType != null && d.ConnectionType.ToLower() == "wired"
                 })
                 .ToListAsync(ct);
 
             var subnets = await db.Subnets.AsNoTracking().OrderBy(s => s.Name).ToListAsync(ct);
+            var seenIps = await SubnetOccupancy.SeenIpsAsync(db, ct);
+            var reservations = await db.IpAssignments.AsNoTracking().Select(a => new { a.SubnetId, a.IpAddress, a.Status }).ToListAsync(ct);
             var subnetRows = subnets.Select(s =>
             {
                 long usable = 0;
-                if (IpCidr.TryParseIPv4Cidr(s.Cidr, out var info, out _)) usable = info.UsableAddresses;
-                var inSubnet = rows.Where(r => r.SubnetId == s.Id).ToList();
+                var free = 0L;
+                var used = 0;
+                var inSubnet = rows.Where(r => false).ToList();
+                if (IpCidr.TryParseIPv4Cidr(s.Cidr, out var info, out _))
+                {
+                    usable = info.UsableAddresses;
+                    inSubnet = rows.Where(r => SubnetOccupancy.TryIp(r.IpAddress, out var u) && SubnetOccupancy.InRange(info, u)).ToList();
+                    var c = SubnetOccupancy.Classify(info, SubnetOccupancy.ParseAll(inSubnet.Select(r => r.IpAddress)), seenIps,
+                        SubnetOccupancy.ParseAll(reservations.Where(a => a.SubnetId == s.Id && SubnetOccupancy.Holds(a.Status)).Select(a => a.IpAddress)));
+                    used = c.Used.Count + c.Seen.Count;
+                    free = c.Free;
+                }
                 return new
                 {
                     s.Id, s.Name, s.Cidr, s.VlanId, usable,
-                    used = inSubnet.Count,
-                    available = Math.Max(0, usable - inSubnet.Count),
+                    used,
+                    available = free,
                     clients = inSubnet.Count(r => !r.IsDevice),
                     devices = inSubnet.Count(r => r.IsDevice),
                     offline = inSubnet.Count(r => r.IsStatusTracked && !r.IsOnline && !r.IgnoreOffline)
@@ -219,12 +231,8 @@ public sealed partial class DashboardApi : IApiModule
                 })
                 .ToListAsync(ct);
 
-            // Addresses a scan saw answering count as occupied, even with no device record.
-            var seenSince = DateTime.UtcNow.AddDays(-30);
-            var observedIps = (await db.IpObservations.AsNoTracking().Where(o => o.LastSeenUtc >= seenSince)
-                .Select(o => o.IpAddress).ToListAsync(ct))
-                .Select(x => IpCidr.TryParseIPv4(x, out var ou, out _) ? (uint?)ou : null)
-                .Where(x => x.HasValue).Select(x => x!.Value).ToList();
+            var observedIps = await SubnetOccupancy.SeenIpsAsync(db, ct);
+            var assignments = await db.IpAssignments.AsNoTracking().Select(a => new { a.SubnetId, a.IpAddress, a.Status }).ToListAsync(ct);
 
             var subnets = (await db.Subnets.AsNoTracking()
                 .Select(s => new { s.Id, s.Name, s.Cidr, s.VlanId })
@@ -236,26 +244,25 @@ public sealed partial class DashboardApi : IApiModule
                 var usable = 0;
                 var used = 0;
                 var seenCount = 0;
+                var reservedCount = 0;
+                var free = 0;
+                var inSubnet = all.Where(d => false).ToList();
                 if (!string.IsNullOrWhiteSpace(s.Cidr) && IpCidr.TryParseIPv4Cidr(s.Cidr.Trim(), out var info, out _))
                 {
+                    // Membership by IP range, the same rule as the subnet list.
+                    inSubnet = all.Where(d => SubnetOccupancy.TryIp(d.IpAddress, out var u) && SubnetOccupancy.InRange(info, u)).ToList();
+                    var c = SubnetOccupancy.Classify(info, SubnetOccupancy.ParseAll(inSubnet.Select(d => d.IpAddress)), observedIps,
+                        SubnetOccupancy.ParseAll(assignments.Where(a => a.SubnetId == s.Id && SubnetOccupancy.Holds(a.Status)).Select(a => a.IpAddress)));
                     usable = (int)Math.Min(int.MaxValue, info.UsableAddresses);
-                    var set = new HashSet<uint>();
-                    foreach (var d in all.Where(d => d.SubnetId == s.Id))
-                    {
-                        var ex = ExtractFirstIPv4(d.IpAddress);
-                        if (ex is null || !IpCidr.TryParseIPv4(ex, out var ip, out _)) continue;
-                        if (ip < info.NetworkUInt || ip > info.BroadcastUInt) continue;
-                        set.Add(ip);
-                    }
-                    foreach (var ou in observedIps)
-                        if (ou >= info.NetworkUInt && ou <= info.BroadcastUInt && set.Add(ou)) seenCount++;
-                    used = set.Count;
+                    seenCount = c.Seen.Count;
+                    reservedCount = c.Reserved.Count;
+                    used = c.Used.Count + seenCount;
+                    free = (int)Math.Min(int.MaxValue, c.Free);
                 }
-                var inSubnet = all.Where(d => d.SubnetId == s.Id).ToList();
                 return new
                 {
                     s.Id, name = s.Name ?? "", cidr = s.Cidr ?? "", s.VlanId,
-                    usable, used, seen = seenCount, free = usable > 0 ? Math.Max(usable - used, 0) : 0,
+                    usable, used, seen = seenCount, reserved = reservedCount, free,
                     clients = inSubnet.Count(d => !d.IsDevice),
                     devices = inSubnet.Count(d => d.IsDevice),
                     offline = inSubnet.Count(d => d.IsStatusTracked && !d.IsOnline && !d.IgnoreOffline)
@@ -394,6 +401,26 @@ public sealed partial class DashboardApi : IApiModule
             if (string.IsNullOrWhiteSpace(name)) return Results.BadRequest(new { error = "Name is required." });
 
             var ip = req?.IpAddress is null ? alert.IpAddress : (string.IsNullOrWhiteSpace(req.IpAddress) ? null : req.IpAddress.Trim());
+
+            static IResult Invalid(string field, string message)
+                => Results.BadRequest(new { error = message, errors = new Dictionary<string, string> { [field] = message } });
+
+            // Only what the user typed is validated; values reported by UniFi are taken as they are.
+            if (!string.IsNullOrWhiteSpace(req?.MacAddress) && mac != UnifiParsers.NormalizeMac(alert.Mac ?? ""))
+            {
+                if (DeviceRules.CanonicalMac(req.MacAddress) is not { } canonicalMac)
+                    return Invalid("macAddress", "Enter a MAC address such as aa:bb:cc:dd:ee:ff.");
+                mac = canonicalMac;
+            }
+            var exists = await db.Devices.AnyAsync(d => d.MacAddress == mac, ct)
+                         || (DeviceRules.CanonicalMac(mac) is { } known && await DeviceRules.MacOwnerAsync(db, known, 0, ct) is not null);
+            if (!exists && ip is not null && !string.Equals(ip, alert.IpAddress?.Trim(), StringComparison.Ordinal))
+            {
+                var (canonical, ipError) = await DeviceRules.CheckIpAsync(db, ip, 0, ct);
+                if (ipError is not null) return Invalid("ipAddress", ipError);
+                ip = canonical;
+            }
+
             var device = new Device
             {
                 Name = name,
@@ -410,12 +437,12 @@ public sealed partial class DashboardApi : IApiModule
             };
             device.SubnetId = await SubnetResolver.ResolveSubnetIdForIpAsync(db, device.IpAddress);
 
-            var exists = await db.Devices.AnyAsync(d => d.MacAddress == device.MacAddress, ct);
             if (!exists) db.Devices.Add(device);
 
             alert.IsAcknowledged = true;
             alert.AcknowledgedAtUtc = DateTime.UtcNow;
             await db.SaveChangesAsync(ct);
+            if (!exists) await IpHistoryHelper.TrackAndSaveAsync(db, new[] { device }, alert.Source ?? "Discovery", ct);
             return Results.Ok(new { ok = true, added = !exists });
         }).RequireAuthorization("CanEdit");
     }

@@ -1,6 +1,8 @@
 using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
+using Netipam.Api;
 using Netipam.Data;
+using Netipam.Helpers;
 using Netipam.Unifi;
 
 namespace Netipam.Services;
@@ -82,66 +84,81 @@ public sealed class UnifiImportService
         var incoming = UnifiParsers.ParseNetworks(doc);
 
         var existing = await _db.Subnets.AsNoTracking().ToListAsync(ct);
-        var byCidr = new Dictionary<string, Subnet>(StringComparer.OrdinalIgnoreCase);
-        foreach (var s in existing.Where(s => !string.IsNullOrWhiteSpace(s.Cidr)))
-            byCidr.TryAdd(s.Cidr.Trim(), s);
+        var byCidr = MapByCidr(existing);
 
         var rows = new List<SubnetImportRow>();
         foreach (var s in incoming)
         {
             if (string.IsNullOrWhiteSpace(s.Cidr)) continue;
-            byCidr.TryGetValue(s.Cidr.Trim(), out var db);
+            // UniFi reports the gateway address (172.21.0.1/24); a subnet is its network address.
+            var cidr = CanonicalCidr(s.Cidr);
+            byCidr.TryGetValue(cidr, out var db);
             var desc = string.IsNullOrWhiteSpace(s.Purpose) ? null : s.Purpose!.Trim();
+            var name = string.IsNullOrWhiteSpace(s.Name) ? db?.Name ?? cidr : s.Name.Trim();
+            var vlan = s.VlanId is >= 1 and <= 4094 ? s.VlanId : null;
 
             var kind =
                 db is null ? "new" :
-                (Changed(db.Name, s.Name) || Changed(db.Cidr, s.Cidr) || Changed(db.Description, desc) ||
+                (Changed(db.Name, name) || Changed(db.Cidr, cidr) || Changed(db.Description, desc) ||
                  Changed(db.DhcpRangeStart, s.DhcpStart) || Changed(db.DhcpRangeEnd, s.DhcpEnd) ||
-                 Changed(db.Dns1, s.Dns1) || Changed(db.Dns2, s.Dns2) || db.VlanId != s.VlanId) ? "changed" : "unchanged";
+                 Changed(db.Dns1, s.Dns1) || Changed(db.Dns2, s.Dns2) || db.VlanId != vlan) ? "changed" : "unchanged";
 
-            rows.Add(new SubnetImportRow(kind != "unchanged", kind, s.Name?.Trim(), s.Cidr.Trim(), desc,
-                s.DhcpStart?.Trim(), s.DhcpEnd?.Trim(), s.VlanId, s.Dns1?.Trim(), s.Dns2?.Trim()));
+            rows.Add(new SubnetImportRow(kind != "unchanged", kind, name, cidr, desc,
+                s.DhcpStart?.Trim(), s.DhcpEnd?.Trim(), vlan, s.Dns1?.Trim(), s.Dns2?.Trim()));
         }
         return new PreviewResult<SubnetImportRow>(rows, $"Loaded {rows.Count} subnets.", waited);
     }
 
     public async Task<CommitResult> CommitSubnetsAsync(IEnumerable<SubnetImportRow> selected, CancellationToken ct)
     {
-        var list = selected.Where(r => !string.IsNullOrWhiteSpace(r.Cidr)).ToList();
+        var list = selected.Where(r => r is not null && !string.IsNullOrWhiteSpace(r.Cidr)).ToList();
         if (list.Count == 0) return new CommitResult(0, 0, 0, "None selected.");
 
         var all = await _db.Subnets.ToListAsync(ct);
-        var byCidr = new Dictionary<string, Subnet>(StringComparer.OrdinalIgnoreCase);
-        foreach (var s in all.Where(s => !string.IsNullOrWhiteSpace(s.Cidr)))
-            byCidr.TryAdd(s.Cidr.Trim(), s);
+        var byCidr = MapByCidr(all);
 
         int created = 0, updated = 0;
         foreach (var r in list)
         {
             var cidr = r.Cidr.Trim();
-            if (cidr.Length > 64 || !IpCidr.TryParseIPv4Cidr(cidr, out _, out _))
+            if (cidr.Length > 64 || !IpCidr.TryParseIPv4Cidr(cidr, out var info, out _))
                 throw new InvalidOperationException($"Invalid CIDR '{Cap(cidr, 64)}'.");
-            if (!byCidr.TryGetValue(cidr, out var entity))
+
+            var isNew = !byCidr.TryGetValue(info.Cidr, out var entity);
+            entity ??= new Subnet();
+
+            // Same validation as adding or editing a subnet by hand. Nothing is saved if any row fails.
+            var input = new SubnetsApi.SubnetInput(Cap(r.Name, int.MaxValue), info.Cidr, Cap(r.Description, 500),
+                r.DhcpStart, r.DhcpEnd, r.Dns1, r.Dns2, r.VlanId is >= 1 and <= 4094 ? r.VlanId : null);
+            var error = SubnetsApi.Normalize(input, entity, all.Where(s => !ReferenceEquals(s, entity)));
+            if (error is not null) throw new InvalidOperationException($"{info.Cidr}: {error}");
+
+            if (isNew)
             {
-                entity = new Subnet();
                 _db.Subnets.Add(entity);
-                byCidr[cidr] = entity;
+                all.Add(entity);
+                byCidr[info.Cidr] = entity;
                 created++;
             }
             else updated++;
-
-            entity.Name = Cap(r.Name, MaxText) ?? "";
-            entity.Cidr = cidr;
-            entity.Description = Cap(r.Description, 500);
-            entity.DhcpRangeStart = Cap(r.DhcpStart, 64);
-            entity.DhcpRangeEnd = Cap(r.DhcpEnd, 64);
-            entity.VlanId = r.VlanId is >= 0 and <= 4094 ? r.VlanId : null;
-            entity.Dns1 = Cap(r.Dns1, 64);
-            entity.Dns2 = Cap(r.Dns2, 64);
         }
 
         await _db.SaveChangesAsync(ct);
+        await SubnetsApi.ResyncDeviceSubnetsAsync(_db, ct);
         return new CommitResult(created, updated, 0, $"Commit complete. Created: {created}, Updated: {updated}.");
+    }
+
+    private static string CanonicalCidr(string cidr)
+        => IpCidr.TryParseIPv4Cidr(cidr, out var info, out _) ? info.Cidr : cidr.Trim();
+
+    /// <summary>Keyed by network/prefix. A record already stored in canonical form wins over a gateway-form one.</summary>
+    private static Dictionary<string, Subnet> MapByCidr(IEnumerable<Subnet> subnets)
+    {
+        var map = new Dictionary<string, Subnet>(StringComparer.OrdinalIgnoreCase);
+        foreach (var s in subnets.Where(s => !string.IsNullOrWhiteSpace(s.Cidr))
+                     .OrderBy(s => s.Cidr.Trim() == CanonicalCidr(s.Cidr) ? 0 : 1))
+            map.TryAdd(CanonicalCidr(s.Cidr), s);
+        return map;
     }
 
     // -----------------------------------------------------------------
@@ -182,11 +199,12 @@ public sealed class UnifiImportService
 
     public async Task<CommitResult> CommitClientsAsync(IEnumerable<ClientImportRow> selected, CancellationToken ct)
     {
-        var list = selected.Where(r => !string.IsNullOrWhiteSpace(r.Mac)).ToList();
+        var list = selected.Where(r => r is not null && !string.IsNullOrWhiteSpace(r.Mac)).ToList();
         if (list.Count == 0) return new CommitResult(0, 0, 0, "None selected.");
 
         var ctx = await LoadTrackedAsync(ct);
         int created = 0, updated = 0;
+        var touched = new List<Device>();
 
         foreach (var r in list)
         {
@@ -215,9 +233,11 @@ public sealed class UnifiImportService
 
             ctx.ByMac[macKey] = entity;
             UpsertName(ctx.ByName, entity);
+            touched.Add(entity);
         }
 
         await _db.SaveChangesAsync(ct);
+        await IpHistoryHelper.TrackAndSaveAsync(_db, touched, "UniFi import", ct);
         return new CommitResult(created, updated, 0, $"Commit complete. Created: {created}, Updated: {updated}.");
     }
 
@@ -319,12 +339,13 @@ public sealed class UnifiImportService
 
     public async Task<CommitResult> CommitInfraAsync(IEnumerable<InfraImportRow> selected, CancellationToken ct)
     {
-        var list = selected.Where(r => !string.IsNullOrWhiteSpace(r.Mac)).ToList();
+        var list = selected.Where(r => r is not null && !string.IsNullOrWhiteSpace(r.Mac)).ToList();
         if (list.Count == 0) return new CommitResult(0, 0, 0, "None selected.");
 
         var ctx = await LoadTrackedAsync(ct);
         var validTypeIds = (await EnsureInfraDeviceTypesAsync(ct)).Values.ToHashSet();
         int created = 0, updated = 0;
+        var touched = new List<Device>();
 
         foreach (var r in list)
         {
@@ -357,9 +378,11 @@ public sealed class UnifiImportService
 
             ctx.ByMac[macKey] = entity;
             UpsertName(ctx.ByName, entity);
+            touched.Add(entity);
         }
 
         await _db.SaveChangesAsync(ct);
+        await IpHistoryHelper.TrackAndSaveAsync(_db, touched, "UniFi import", ct);
         return new CommitResult(created, updated, 0, $"Commit complete. Created: {created}, Updated: {updated}.");
     }
 
@@ -415,17 +438,18 @@ public sealed class UnifiImportService
 
     public async Task<CommitResult> CommitClientUpdatesAsync(IEnumerable<ClientUpdateImportRow> rowsIn, CancellationToken ct)
     {
-        var rows = rowsIn.Where(r => r.Kind != "unchanged" && !string.IsNullOrWhiteSpace(r.Mac)).ToList();
+        var rows = rowsIn.Where(r => r is not null && r.Kind != "unchanged" && !string.IsNullOrWhiteSpace(r.Mac)).ToList();
         if (rows.Count == 0) return new CommitResult(0, 0, 0, "Nothing to apply.");
 
         var ctx = await LoadTrackedAsync(ct);
         int created = 0, updated = 0, fieldsApplied = 0;
+        var touched = new List<Device>();
 
         foreach (var r in rows)
         {
             var mac = RequireMac(r.Mac);
             var applyKeys = new HashSet<string>(r.Apply ?? new List<string>(), StringComparer.OrdinalIgnoreCase);
-            var applyFields = (r.Fields ?? new List<UpdateFieldRow>()).Where(f => f.Changed && applyKeys.Contains(f.Key)).ToList();
+            var applyFields = (r.Fields ?? new List<UpdateFieldRow>()).Where(f => f is not null && f.Changed && applyKeys.Contains(f.Key)).ToList();
 
             var isNew = !ctx.ByMac.TryGetValue(mac, out var entity);
             if (isNew)
@@ -461,9 +485,12 @@ public sealed class UnifiImportService
 
             ctx.ByMac[mac] = entity;
             UpsertName(ctx.ByName, entity);
+            // Only rows that create a device or write its IP add history.
+            if (isNew || applyFields.Any(f => f.Key == "ipAddress")) touched.Add(entity);
         }
 
         await _db.SaveChangesAsync(ct);
+        await IpHistoryHelper.TrackAndSaveAsync(_db, touched, "UniFi import", ct);
         return new CommitResult(created, updated, fieldsApplied,
             $"Commit complete. Created: {created}, Updated: {updated}, Fields applied: {fieldsApplied}.");
     }

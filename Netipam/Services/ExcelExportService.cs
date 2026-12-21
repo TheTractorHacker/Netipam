@@ -74,16 +74,13 @@ public sealed class ExcelExportService
             AddSubnetsSheet(wb, "Subnets", subnets, summaries);
 
             // A single SubnetIps summary tab (optional but handy)
-            // We’ll include only “Used” IPs across all subnets to keep it reasonable.
+            // Only occupied addresses, built from devices and scan results, so subnets of any size are included.
             var allUsed = new List<(Subnet subnet, SubnetIpRow row)>();
             foreach (var s in subnets)
             {
                 if (string.IsNullOrWhiteSpace(s.Cidr)) continue;
-                if (!IpCidr.TryParseIPv4Cidr(s.Cidr, out var info, out _)) continue;
-                if (info.UsableAddresses > 8192) continue; // mirror your safety limit idea
-
-                var rows = await BuildSubnetIpRowsAsync(db, s, ct);
-                allUsed.AddRange(rows.Where(r => r.IsUsed).Select(r => (s, r)));
+                var rows = await BuildSubnetIpRowsAsync(db, s, ct, occupiedOnly: true);
+                allUsed.AddRange(rows.Select(r => (s, r)));
             }
             AddSubnetIpsSummarySheet(wb, "SubnetIps (Used)", allUsed);
 
@@ -196,7 +193,8 @@ public sealed class ExcelExportService
     // Subnet IP rows (match SubnetIps.razor)
     // ---------------------------
 
-    private static async Task<List<SubnetIpRow>> BuildSubnetIpRowsAsync(AppDbContext db, Subnet subnet, CancellationToken ct)
+    private static async Task<List<SubnetIpRow>> BuildSubnetIpRowsAsync(AppDbContext db, Subnet subnet, CancellationToken ct,
+        bool occupiedOnly = false)
     {
         if (!IpCidr.TryParseIPv4Cidr(subnet.Cidr, out var info, out _))
             return new();
@@ -234,11 +232,7 @@ public sealed class ExcelExportService
 
         foreach (var d in devicesWithIp)
         {
-            var ipText = (d.IpAddress ?? "").Trim();
-
-            // If IpAddress can contain extra text (like "192.168.1.10 (DHCP)"),
-            // swap to the same regex approach used in SubnetIps.razor.
-            if (!IpCidr.TryParseIPv4(ipText, out var ipUInt, out _))
+            if (!SubnetOccupancy.TryIp(d.IpAddress, out var ipUInt))
                 continue;
 
             if (ipUInt < info.NetworkUInt || ipUInt > info.BroadcastUInt)
@@ -252,10 +246,14 @@ public sealed class ExcelExportService
             list.Add(d);
         }
 
-        var usableIps = GetUsableIpUInts(info);
+        var seen = (await SubnetOccupancy.SeenIpsAsync(db, ct))
+            .Where(u => SubnetOccupancy.IsUsable(info, u)).ToHashSet();
+        var ips = occupiedOnly
+            ? byIp.Keys.Union(seen).Order().ToList()
+            : GetUsableIpUInts(info);
 
-        var rows = new List<SubnetIpRow>(usableIps.Count);
-        foreach (var u in usableIps)
+        var rows = new List<SubnetIpRow>(ips.Count);
+        foreach (var u in ips)
         {
             byIp.TryGetValue(u, out var devs);
             devs ??= new List<Device>();
@@ -265,7 +263,8 @@ public sealed class ExcelExportService
                 IpUInt = u,
                 Ip = IpCidr.UIntToIPv4(u),
                 Devices = devs,
-                Reservation = reservationsByIp.TryGetValue(u, out var resv) ? resv : null
+                Reservation = reservationsByIp.TryGetValue(u, out var resv) ? resv : null,
+                Seen = devs.Count == 0 && seen.Contains(u)
             });
         }
 
@@ -352,9 +351,13 @@ public sealed class ExcelExportService
         return row.IpUInt >= min && row.IpUInt <= max;
     }
 
+    private const string SeenLabel = "In use (unmanaged)";
+
     private static string FormatIpStatus(Subnet subnet, SubnetIpRow row)
         => GetRowStatus(subnet, row) switch
         {
+            // Same precedence as the address map: an explicit Reserved/Deprecated mark stays.
+            IpDisplayStatus.Available or IpDisplayStatus.Dhcp when row.Seen => SeenLabel,
             IpDisplayStatus.AssignedDhcp => "Assigned (DHCP)",
             IpDisplayStatus.AssignedStatic => "Assigned (Static)",
             IpDisplayStatus.Reserved => "Reserved",
@@ -402,90 +405,39 @@ public sealed class ExcelExportService
             .AsNoTracking()
             .ToListAsync(ct);
 
-        var usedIpBySubnet = new Dictionary<int, HashSet<uint>>();
-        var reservedIpBySubnet = new Dictionary<int, HashSet<uint>>();
-        foreach (var subnetId in subnetInfos.Keys)
+        // Membership by IP range and the shared counting rule, as in the subnet list.
+        var seenIps = await SubnetOccupancy.SeenIpsAsync(db, ct);
+        var counts = new Dictionary<int, SubnetOccupancy.Counts>();
+        var clientCounts = new Dictionary<int, int>();
+        var deviceCounts = new Dictionary<int, int>();
+        var offlineCounts = new Dictionary<int, int>();
+        var markedIps = new Dictionary<int, HashSet<uint>>();
+        foreach (var (subnetId, info) in subnetInfos)
         {
-            usedIpBySubnet[subnetId] = new HashSet<uint>();
-            reservedIpBySubnet[subnetId] = new HashSet<uint>();
+            var members = devices.Where(d => SubnetOccupancy.TryIp(d.IpAddress, out var u) && SubnetOccupancy.InRange(info, u)).ToList();
+            counts[subnetId] = SubnetOccupancy.Classify(info,
+                SubnetOccupancy.ParseAll(members.Select(d => d.IpAddress)), seenIps,
+                SubnetOccupancy.ParseAll(assignments.Where(a => a.SubnetId == subnetId && SubnetOccupancy.Holds(a.Status)).Select(a => a.IpAddress)));
+            clientCounts[subnetId] = members.Count(d => !d.IsDevice);
+            deviceCounts[subnetId] = members.Count(d => d.IsDevice);
+            markedIps[subnetId] = SubnetOccupancy.ParseAll(assignments.Where(a => a.SubnetId == subnetId).Select(a => a.IpAddress)).ToHashSet();
+            offlineCounts[subnetId] = members.Count(d => d.IsStatusTracked && !d.IsOnline && !d.IgnoreOffline);
         }
-
-        foreach (var d in devices)
-        {
-            if (d.SubnetId is null)
-                continue;
-
-            if (!subnetInfos.TryGetValue(d.SubnetId.Value, out var info))
-                continue;
-
-            var extracted = ExtractFirstIPv4(d.IpAddress);
-            if (extracted is null)
-                continue;
-
-            if (!IpCidr.TryParseIPv4(extracted, out var ipUInt, out _))
-                continue;
-
-            if (ipUInt < info.NetworkUInt || ipUInt > info.BroadcastUInt)
-                continue;
-
-            usedIpBySubnet[d.SubnetId.Value].Add(ipUInt);
-        }
-
-        foreach (var a in assignments)
-        {
-            if (!subnetInfos.TryGetValue(a.SubnetId, out var info))
-                continue;
-
-            var extracted = ExtractFirstIPv4(a.IpAddress);
-            if (extracted is null)
-                continue;
-
-            if (!IpCidr.TryParseIPv4(extracted, out var ipUInt, out _))
-                continue;
-
-            if (ipUInt < info.NetworkUInt || ipUInt > info.BroadcastUInt)
-                continue;
-
-            if (!reservedIpBySubnet.TryGetValue(a.SubnetId, out var set))
-                continue;
-
-            set.Add(ipUInt);
-        }
-
-        var clientCounts = devices
-            .Where(d => d.SubnetId != null && !d.IsDevice)
-            .GroupBy(d => d.SubnetId!.Value)
-            .ToDictionary(g => g.Key, g => g.Count());
-
-        var deviceCounts = devices
-            .Where(d => d.SubnetId != null && d.IsDevice)
-            .GroupBy(d => d.SubnetId!.Value)
-            .ToDictionary(g => g.Key, g => g.Count());
-
-        var offlineCounts = devices
-            .Where(d => d.SubnetId != null && d.IsStatusTracked && !d.IsOnline && !d.IgnoreOffline)
-            .GroupBy(d => d.SubnetId!.Value)
-            .ToDictionary(g => g.Key, g => g.Count());
 
         foreach (var s in subnets)
         {
             summaries[s.Id] = new SubnetSummary(
                 UsableRange: FormatUsableRange(s.Cidr),
                 UsableCount: FormatUsableCount(s.Cidr),
-                UsedIps: GetCount(usedIpBySubnet, s.Id),
+                UsedIps: counts.GetValueOrDefault(s.Id)?.Used.Count ?? 0,
+                Unmanaged: counts.GetValueOrDefault(s.Id)?.Seen.Count ?? 0,
                 Clients: GetCount(clientCounts, s.Id),
                 Devices: GetCount(deviceCounts, s.Id),
                 Offline: GetCount(offlineCounts, s.Id),
                 DhcpRange: FormatDhcpRange(s),
                 Vlan: FormatVlan(s.VlanId),
                 Dns: FormatDns(s),
-                NextFreeIps: FormatNextFreeIps(
-                    s.Id,
-                    s.DhcpRangeStart,
-                    s.DhcpRangeEnd,
-                    subnetInfos,
-                    usedIpBySubnet,
-                    reservedIpBySubnet));
+                NextFreeIps: FormatNextFreeIps(s, subnetInfos, counts, markedIps));
         }
 
         return summaries;
@@ -573,7 +525,7 @@ public sealed class ExcelExportService
 
         var headers = new[]
         {
-            "Name", "CIDR", "Usable Range", "Usable", "Used IPs", "Clients", "Devices", "Offline",
+            "Name", "CIDR", "Usable Range", "Usable", "Used IPs", "In use (unmanaged)", "Clients", "Devices", "Offline",
             "DHCP Range", "VLAN", "DNS", "Next Available IPs", "Description"
         };
 
@@ -596,6 +548,7 @@ public sealed class ExcelExportService
             ws.Cell(r, c++).Value = summary.UsableRange;
             ws.Cell(r, c++).Value = summary.UsableCount;
             ws.Cell(r, c++).Value = summary.UsedIps;
+            ws.Cell(r, c++).Value = summary.Unmanaged;
             ws.Cell(r, c++).Value = summary.Clients;
             ws.Cell(r, c++).Value = summary.Devices;
             ws.Cell(r, c++).Value = summary.Offline;
@@ -904,7 +857,7 @@ public sealed class ExcelExportService
             ws.Cell(r, c++).Value = subnet.Name;
             ws.Cell(r, c++).Value = subnet.Cidr;
             ws.Cell(r, c++).Value = row.Ip;
-            ws.Cell(r, c++).Value = IsRowOnline(row) ? "Online" : "Offline";
+            ws.Cell(r, c++).Value = !row.IsUsed ? SeenLabel : IsRowOnline(row) ? "Online" : "Offline";
 
             if (row.Devices.Count == 1)
             {
@@ -1194,22 +1147,16 @@ public sealed class ExcelExportService
     }
 
     private static string FormatNextFreeIps(
-        int subnetId,
-        string? dhcpStart,
-        string? dhcpEnd,
+        Subnet s,
         IReadOnlyDictionary<int, IpCidr.CidrInfo> subnetInfos,
-        IReadOnlyDictionary<int, HashSet<uint>> usedIpBySubnet,
-        IReadOnlyDictionary<int, HashSet<uint>> reservedIpBySubnet)
+        IReadOnlyDictionary<int, SubnetOccupancy.Counts> counts,
+        IReadOnlyDictionary<int, HashSet<uint>> markedIps)
     {
-        if (!subnetInfos.TryGetValue(subnetId, out var info))
+        if (!subnetInfos.TryGetValue(s.Id, out var info) || !counts.TryGetValue(s.Id, out var c))
             return "-";
 
-        usedIpBySubnet.TryGetValue(subnetId, out var usedSet);
-        reservedIpBySubnet.TryGetValue(subnetId, out var reservedSet);
-        usedSet ??= new HashSet<uint>();
-        reservedSet ??= new HashSet<uint>();
-
-        var ips = FindNextFreeIps(info, dhcpStart, dhcpEnd, usedSet, reservedSet, 3);
+        var taken = c.Used.Union(c.Seen).ToHashSet();
+        var ips = FindNextFreeIps(info, s.DhcpRangeStart, s.DhcpRangeEnd, taken, markedIps.GetValueOrDefault(s.Id) ?? new(), 3);
         return ips.Count == 0 ? "-" : string.Join(", ", ips);
     }
 
@@ -1269,9 +1216,6 @@ public sealed class ExcelExportService
     private static int GetCount(IReadOnlyDictionary<int, int> map, int subnetId)
         => map.TryGetValue(subnetId, out var count) ? count : 0;
 
-    private static int GetCount(IReadOnlyDictionary<int, HashSet<uint>> map, int subnetId)
-        => map.TryGetValue(subnetId, out var set) ? set.Count : 0;
-
     private enum IpDisplayStatus
     {
         Available,
@@ -1289,6 +1233,8 @@ public sealed class ExcelExportService
         public List<Device> Devices { get; set; } = new();
         public IpAssignment? Reservation { get; set; }
         public bool IsUsed => Devices.Count > 0;
+        /// <summary>A recent scan got an answer here but no device record owns the address.</summary>
+        public bool Seen { get; set; }
     }
 
     private sealed record DeviceLite(
@@ -1303,6 +1249,7 @@ public sealed class ExcelExportService
         string UsableRange,
         string UsableCount,
         int UsedIps,
+        int Unmanaged,
         int Clients,
         int Devices,
         int Offline,
@@ -1315,6 +1262,7 @@ public sealed class ExcelExportService
             UsableRange: "—",
             UsableCount: "-",
             UsedIps: 0,
+            Unmanaged: 0,
             Clients: 0,
             Devices: 0,
             Offline: 0,

@@ -4,7 +4,11 @@ using Netipam.Data;
 
 namespace Netipam.Api;
 
-/// <summary>UniFi import (port of UnifiImport.razor). Viewers could not use the classic page, so everything needs CanEdit.</summary>
+/// <summary>
+/// UniFi import (port of UnifiImport.razor). Viewers could not use the classic page, so everything needs CanEdit.
+/// These endpoints only ever talk to the Admin-configured controller (Settings -> UniFi is AdminOnly), so Editors
+/// cannot steer the outgoing requests.
+/// </summary>
 public sealed class ImportApi : IApiModule
 {
     public sealed record SubnetsBody(List<SubnetImportRow>? Rows);
@@ -17,6 +21,9 @@ public sealed class ImportApi : IApiModule
 
     private static string Root(Exception ex)
     {
+        // UnifiApiClient builds friendly, body-free messages on the outer exception (e.g. the login 403 hint,
+        // connect timeouts); unwrapping those would replace them with raw socket text.
+        if (ex is HttpRequestException or InvalidOperationException) return ex.Message;
         var e = ex;
         while (e.InnerException != null) e = e.InnerException;
         return e.Message;

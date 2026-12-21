@@ -13,12 +13,13 @@ WORKDIR /src
 
 COPY Netipam/Netipam.csproj Netipam/
 COPY Netipam.Postgres/Netipam.Postgres.csproj Netipam.Postgres/
-RUN dotnet restore Netipam.Postgres/Netipam.Postgres.csproj
+RUN dotnet restore Netipam.Postgres/Netipam.Postgres.csproj -r linux-x64
 
 COPY . .
 COPY --from=web /Netipam/wwwroot/app /src/Netipam/wwwroot/app
-RUN dotnet publish Netipam/Netipam.csproj -c Release -o /app/publish /p:UseAppHost=false \
- && dotnet publish Netipam.Postgres/Netipam.Postgres.csproj -c Release -o /app/publish /p:UseAppHost=false
+# linux-x64 only: drops the native SQLite builds for every other platform from the image.
+RUN dotnet publish Netipam/Netipam.csproj -c Release -r linux-x64 --self-contained false -o /app/publish /p:UseAppHost=false \
+ && dotnet publish Netipam.Postgres/Netipam.Postgres.csproj -c Release -r linux-x64 --self-contained false -o /app/publish /p:UseAppHost=false
 
 FROM mcr.microsoft.com/dotnet/aspnet:10.0 AS final
 WORKDIR /app

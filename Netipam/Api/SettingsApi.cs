@@ -1,7 +1,7 @@
 using System.Text.Json;
 using Microsoft.AspNetCore.Identity;
 using Microsoft.EntityFrameworkCore;
-using Netipam.Components.Layout;
+using Netipam.Helpers;
 using Netipam.Data;
 using Netipam.Proxmox;
 using Netipam.Services;
@@ -56,23 +56,30 @@ public sealed class SettingsApi : IApiModule
             });
         }).RequireAuthorization();
 
-        g.MapGet("", async (AppSettingsService settings, UnifiUpdaterControl updater, CancellationToken ct) =>
+        // Connection settings (URLs, usernames, secrets), their tests and profile management are Admin-only.
+        // Editors keep General settings, the updater status and "Run now".
+        g.MapGet("", async (AppSettingsService settings, UnifiUpdaterControl updater, HttpContext http, CancellationToken ct) =>
         {
             var s = await settings.LoadAsync(ct);
+            var admin = http.User.IsInRole("Admin");
             return Results.Ok(new
             {
                 general = new
                 {
                     s.SiteTitle, s.DateFormat, s.UiAutoRefreshSeconds, s.SubnetFreeIpDisplayCount,
                     s.UpdaterLogRetentionHours, s.UiShowWanStatus,
-                    themeName = MainLayout.NormalizeThemeName(s.ThemeName),
+                    themeName = Themes.NormalizeThemeName(s.ThemeName),
                 },
                 dateFormats = DateFormats,
-                themes = MainLayout.GetThemeOptions().Select(t => new { name = t.Name, displayName = t.DisplayName }),
+                themes = Themes.GetThemeOptions().Select(t => new { name = t.Name, displayName = t.DisplayName }),
                 unifi = new
                 {
-                    baseUrl = s.UnifiBaseUrl, siteName = s.UnifiSiteName, authMode = s.UnifiAuthMode,
-                    username = s.UnifiUsername,
+                    canManage = admin,
+                    configured = !string.IsNullOrWhiteSpace(s.UnifiBaseUrl),
+                    baseUrl = admin ? s.UnifiBaseUrl : null,
+                    siteName = admin ? s.UnifiSiteName : null,
+                    authMode = s.UnifiAuthMode,
+                    username = admin ? s.UnifiUsername : null,
                     hasPassword = !string.IsNullOrWhiteSpace(s.UnifiPasswordProtected),
                     hasApiKey = !string.IsNullOrWhiteSpace(s.UnifiApiKeyProtected),
                     updaterEnabled = s.UnifiUpdaterEnabled,
@@ -101,7 +108,7 @@ public sealed class SettingsApi : IApiModule
 
             var title = string.IsNullOrWhiteSpace(r.SiteTitle) ? "Netipam" : r.SiteTitle.Trim();
             var date = string.IsNullOrWhiteSpace(r.DateFormat) ? DateFormats[0] : r.DateFormat.Trim();
-            var theme = MainLayout.NormalizeThemeName(r.ThemeName);
+            var theme = Themes.NormalizeThemeName(r.ThemeName);
 
             await settings.UpdateAsync(s =>
             {
@@ -127,6 +134,9 @@ public sealed class SettingsApi : IApiModule
             var lenErr = TooLong(("UniFi URL", r.BaseUrl, 255), ("Site name", r.SiteName, 64), ("Username", r.Username, 128),
                 ("Password", r.Password, 512), ("API key", r.ApiKey, 512));
             if (lenErr is not null) return Results.BadRequest(new { error = lenErr });
+
+            if (!string.IsNullOrWhiteSpace(r.BaseUrl) && RemoteEndpointGuard.ValidateBaseUrl(r.BaseUrl, "UniFi") is { } urlErr)
+                return Results.BadRequest(new { error = urlErr });
 
             var interval = r.UpdaterIntervalSeconds <= 0 ? 0 : Math.Clamp(r.UpdaterIntervalSeconds, MinInterval, 86400);
 
@@ -163,21 +173,24 @@ public sealed class SettingsApi : IApiModule
                 s.UnifiSyncModel = r.SyncModel;
             });
             return Results.Ok(new { ok = true });
-        });
+        }).RequireAuthorization("AdminOnly");
 
-        g.MapPost("/unifi/test", async (UnifiApiClient client, AppSettingsService settings) =>
+        g.MapPost("/unifi/test", async (UnifiApiClient client, AppSettingsService settings, ILogger<SettingsApi> log, CancellationToken ct) =>
         {
             try
             {
-                using var doc = await client.GetActiveClientsAsync();
-                var s = await settings.LoadAsync();
+                using var doc = await client.GetActiveClientsAsync(ct);
+                var s = await settings.LoadAsync(ct);
                 return Results.Ok(new { ok = true, message = "UniFi responded successfully.", at = DateTime.UtcNow.ToString("o"), s.DateFormat });
             }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
             catch (Exception ex)
             {
+                // Client messages are built from status codes only (no remote bodies); see UnifiApiClient.
+                log.LogWarning(ex, "UniFi connection test failed.");
                 return Results.Ok(new { ok = false, message = ex.Message });
             }
-        });
+        }).RequireAuthorization("AdminOnly");
 
         g.MapPost("/unifi/run", (UnifiUpdaterControl updater) =>
         {
@@ -188,11 +201,12 @@ public sealed class SettingsApi : IApiModule
         g.MapGet("/unifi/status", (UnifiUpdaterControl updater) => Results.Ok(UnifiStatus(updater)));
 
         // ---------------- Proxmox ----------------
-        g.MapGet("/proxmox", async (AppDbContext db, CancellationToken ct) =>
+        g.MapGet("/proxmox", async (AppDbContext db, HttpContext http, CancellationToken ct) =>
         {
             await EnsureProxmoxClientTypesAsync(db, ct);
             var list = await db.ProxmoxInstances.AsNoTracking().OrderBy(p => p.Name).ToListAsync(ct);
-            return Results.Ok(list.Select(ProxmoxDto));
+            var admin = http.User.IsInRole("Admin");
+            return Results.Ok(list.Select(p => ProxmoxDto(p, admin)));
         });
 
         g.MapPost("/proxmox", async (ProxmoxRequest r, AppDbContext db, AppSettingsService settings, ProxmoxUpdaterControl px, CancellationToken ct) =>
@@ -208,8 +222,8 @@ public sealed class SettingsApi : IApiModule
 
             var scheduled = false;
             if (e.Enabled) { ScheduleProxmoxTrigger(px); scheduled = true; }
-            return Results.Ok(new { profile = ProxmoxDto(e), updaterScheduled = scheduled, delaySeconds = ProxmoxEnableTransitionDelaySeconds });
-        });
+            return Results.Ok(new { profile = ProxmoxDto(e, true), updaterScheduled = scheduled, delaySeconds = ProxmoxEnableTransitionDelaySeconds });
+        }).RequireAuthorization("AdminOnly");
 
         g.MapPut("/proxmox/{id:int}", async (int id, ProxmoxRequest r, AppDbContext db, AppSettingsService settings, ProxmoxUpdaterControl px, CancellationToken ct) =>
         {
@@ -232,23 +246,35 @@ public sealed class SettingsApi : IApiModule
 
             var scheduled = false;
             if (e.Enabled && !wasEnabled) { ScheduleProxmoxTrigger(px); scheduled = true; }
-            return Results.Ok(new { profile = ProxmoxDto(e), updaterScheduled = scheduled, delaySeconds = ProxmoxEnableTransitionDelaySeconds });
-        });
+            return Results.Ok(new { profile = ProxmoxDto(e, true), updaterScheduled = scheduled, delaySeconds = ProxmoxEnableTransitionDelaySeconds });
+        }).RequireAuthorization("AdminOnly");
 
         g.MapDelete("/proxmox/{id:int}", async (int id, AppDbContext db, CancellationToken ct) =>
         {
             var e = await db.ProxmoxInstances.FirstOrDefaultAsync(p => p.Id == id, ct);
             if (e is null) return Results.NotFound(new { error = "Profile not found." });
+
+            // The FK is ON DELETE SET NULL, which would leave IsProxmoxHost=true with no instance and make those
+            // devices fail validation on their next save. Clear the host mapping on them in the same save.
+            var hosts = await db.Devices.Where(d => d.ProxmoxInstanceId == id).ToListAsync(ct);
+            foreach (var d in hosts)
+            {
+                d.IsProxmoxHost = false;
+                d.ProxmoxInstanceId = null;
+                d.ProxmoxNodeIdentifier = null;
+            }
             db.ProxmoxInstances.Remove(e);
             await db.SaveChangesAsync(ct);
-            return Results.Ok(new { ok = true });
-        });
+            return Results.Ok(new { ok = true, clearedHosts = hosts.Count });
+        }).RequireAuthorization("AdminOnly");
 
-        g.MapPost("/proxmox/test", async (ProxmoxTestRequest r, AppDbContext db, AppSettingsService settings, ProxmoxApiClient client, CancellationToken ct) =>
+        g.MapPost("/proxmox/test", async (ProxmoxTestRequest r, AppDbContext db, AppSettingsService settings, ProxmoxApiClient client, ILogger<SettingsApi> log, CancellationToken ct) =>
         {
             try
             {
                 var baseUrl = r.BaseUrl?.Trim() ?? "";
+                if (RemoteEndpointGuard.ValidateBaseUrl(baseUrl, "Proxmox") is { } urlErr)
+                    return Results.Ok(new { ok = false, message = urlErr });
                 var tokenId = r.ApiTokenId?.Trim() ?? "";
                 var secret = r.ApiTokenSecret;
                 if (string.IsNullOrWhiteSpace(secret) && r.Id is int id)
@@ -274,11 +300,23 @@ public sealed class SettingsApi : IApiModule
             {
                 return Results.Ok(new { ok = false, message = "Timed out connecting to Proxmox. Check the URL and network reachability." });
             }
-            catch (Exception ex)
+            catch (HttpRequestException ex)
             {
+                log.LogWarning(ex, "Proxmox connection test failed.");
+                return Results.Ok(new { ok = false, message = $"Cannot reach Proxmox: {ex.InnerException?.Message ?? ex.Message}" });
+            }
+            catch (InvalidOperationException ex)
+            {
+                // Messages from ProxmoxApiClient / RemoteEndpointGuard carry status codes and hints only, never remote bodies.
+                log.LogWarning(ex, "Proxmox connection test failed.");
                 return Results.Ok(new { ok = false, message = ex.Message });
             }
-        });
+            catch (Exception ex)
+            {
+                log.LogWarning(ex, "Proxmox connection test failed.");
+                return Results.Ok(new { ok = false, message = "Proxmox connection test failed. See the server log for details." });
+            }
+        }).RequireAuthorization("AdminOnly");
 
         g.MapPost("/proxmox/run", (ProxmoxUpdaterControl px) =>
         {
@@ -366,9 +404,11 @@ public sealed class SettingsApi : IApiModule
         lastError = string.IsNullOrWhiteSpace(u.LastError) ? null : u.LastError,
     };
 
-    private static object ProxmoxDto(ProxmoxInstance p) => new
+    private static object ProxmoxDto(ProxmoxInstance p, bool admin) => new
     {
-        p.Id, p.Name, p.Enabled, p.BaseUrl, p.ApiTokenId,
+        p.Id, p.Name, p.Enabled,
+        baseUrl = admin ? p.BaseUrl : null,
+        apiTokenId = admin ? p.ApiTokenId : null,
         hasToken = !string.IsNullOrWhiteSpace(p.ApiTokenSecretProtected),
         p.IntervalSeconds, p.UpdateExistingHostAssignments, p.UpdateGuestClientType,
     };
@@ -377,6 +417,7 @@ public sealed class SettingsApi : IApiModule
     {
         if (string.IsNullOrWhiteSpace(r.Name)) return "Proxmox profile name is required.";
         if (string.IsNullOrWhiteSpace(r.BaseUrl)) return "Proxmox URL is required.";
+        if (RemoteEndpointGuard.ValidateBaseUrl(r.BaseUrl, "Proxmox") is { } urlErr) return urlErr;
         if (string.IsNullOrWhiteSpace(r.ApiTokenId)) return "Proxmox API token ID is required.";
         if (isNew && string.IsNullOrWhiteSpace(r.ApiTokenSecret))
             return "Proxmox API token secret is required for new profiles.";

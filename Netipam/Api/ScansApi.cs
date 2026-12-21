@@ -41,20 +41,14 @@ public sealed class ScansApi : IApiModule
             else if (subnetHosts > NetworkScanService.MaxHosts)
                 return Results.BadRequest(new { error = "This subnet is large. Pick a block of /22 or smaller to scan." });
 
-            var (first, last) = NetworkScanService.HostRange(scanInfo);
+            var (first, last) = NetworkScanService.HostRange(scanInfo, info);
             var hosts = last - first + 1;
             if (hosts > NetworkScanService.MaxHosts)
                 return Results.BadRequest(new { error = $"Block too large: at most {NetworkScanService.MaxHosts} hosts (/22) can be scanned." });
             if ((long)hosts * ports.Length > NetworkScanService.MaxProbes)
                 return Results.BadRequest(new { error = "Too many probes (hosts x ports). Use fewer ports." });
 
-            var devs = await db.Devices.AsNoTracking()
-                .Where(d => d.IpAddress != null && d.IpAddress != "")
-                .Select(d => new { d.Id, d.Name, d.IpAddress, d.IsOnline })
-                .ToListAsync(ct);
-            var known = devs.Select(d => (d.IpAddress!.Trim(), new NetworkScanService.KnownDevice(d.Id, d.Name, d.IsOnline)));
-
-            var id = scans.TryStart(subnet.Id, subnet.Name, scanInfo, profile, ports, known);
+            var id = scans.TryStart(subnet.Id, subnet.Name, scanInfo, profile, ports, (first, last));
             if (id == null) return Results.Conflict(new { error = "A scan is already running." });
             log.LogInformation("Network scan {ScanId} started by {User}: {Cidr} profile={Profile}", id, http.User.Identity?.Name ?? "unknown", scanInfo.Cidr, profile);
             return Results.Accepted($"/api/scans/{id}", new { id });
@@ -63,9 +57,15 @@ public sealed class ScansApi : IApiModule
         api.MapGet("/scans", (NetworkScanService scans) => Results.Ok(new { items = scans.List() }))
             .RequireAuthorization("CanEdit");
 
-        api.MapGet("/scans/{id}", (string id, NetworkScanService scans) =>
-            scans.Get(id) is { } job ? Results.Ok(job) : Results.NotFound(new { error = "Scan not found." }))
-            .RequireAuthorization("CanEdit");
+        api.MapGet("/scans/{id}", async (string id, AppDbContext db, NetworkScanService scans, CancellationToken ct) =>
+        {
+            var devs = await db.Devices.AsNoTracking()
+                .Where(d => d.IpAddress != null && d.IpAddress != "")
+                .Select(d => new { d.Id, d.Name, d.IpAddress, d.IsOnline })
+                .ToListAsync(ct);
+            var known = devs.Select(d => ((string?)d.IpAddress, new NetworkScanService.KnownDevice(d.Id, d.Name, d.IsOnline)));
+            return scans.Get(id, known) is { } job ? Results.Ok(job) : Results.NotFound(new { error = "Scan not found." });
+        }).RequireAuthorization("CanEdit");
 
         api.MapPost("/scans/{id}/cancel", (string id, NetworkScanService scans) =>
             scans.Cancel(id) ? Results.Ok(new { ok = true }) : Results.NotFound(new { error = "Scan not found." }))

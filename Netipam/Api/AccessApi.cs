@@ -146,9 +146,8 @@ public sealed class AccessApi : IApiModule
         api.MapPost("/access/categories", async (CategoryBody body, AppDbContext db) =>
         {
             var name = body.Name?.Trim();
-            if (string.IsNullOrWhiteSpace(name))
-                return Results.BadRequest(new { error = "Name is required." });
-            var e = new AccessCategory { Name = name, Description = Clean(body.Description) };
+            if (await CheckCategory(db, name, body.Description, null) is { } bad) return bad;
+            var e = new AccessCategory { Name = name!, Description = Clean(body.Description) };
             db.AccessCategories.Add(e);
             await db.SaveChangesAsync();
             return Results.Ok(new { id = e.Id, name = e.Name, description = e.Description, deviceCount = 0 });
@@ -159,9 +158,11 @@ public sealed class AccessApi : IApiModule
             var e = await db.AccessCategories.FirstOrDefaultAsync(c => c.Id == id);
             if (e is null) return Results.NotFound(new { error = "Access category not found." });
             var name = body.Name?.Trim();
-            if (string.IsNullOrWhiteSpace(name))
-                return Results.BadRequest(new { error = "Name is required." });
-            e.Name = name;
+            // An unchanged name is not re-checked, so existing long or duplicate names can still be edited.
+            if (name != e.Name && await CheckCategory(db, name, body.Description, id) is { } bad) return bad;
+            if (Clean(body.Description) is { Length: > 500 })
+                return Results.BadRequest(new { error = "Description must be 500 characters or fewer." });
+            e.Name = name!;
             e.Description = Clean(body.Description);
             await db.SaveChangesAsync();
             return Results.Ok(new { id = e.Id, name = e.Name, description = e.Description });
@@ -177,6 +178,18 @@ public sealed class AccessApi : IApiModule
             await db.SaveChangesAsync();
             return Results.Ok(new { ok = true });
         }).RequireAuthorization("CanEdit");
+    }
+
+    private static async Task<IResult?> CheckCategory(AppDbContext db, string? name, string? description, int? selfId)
+    {
+        if (string.IsNullOrWhiteSpace(name)) return Results.BadRequest(new { error = "Name is required." });
+        if (name.Length > 100) return Results.BadRequest(new { error = "Name must be 100 characters or fewer." });
+        if (Clean(description) is { Length: > 500 })
+            return Results.BadRequest(new { error = "Description must be 500 characters or fewer." });
+        var lower = name.ToLower();
+        if (await db.AccessCategories.AsNoTracking().AnyAsync(c => c.Id != selfId && c.Name.ToLower() == lower))
+            return Results.Conflict(new { error = "A category with this name already exists." });
+        return null;
     }
 
     private static string? Clean(string? s) => string.IsNullOrWhiteSpace(s) ? null : s.Trim();

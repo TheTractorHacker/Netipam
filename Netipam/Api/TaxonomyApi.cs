@@ -1,6 +1,5 @@
 using Microsoft.EntityFrameworkCore;
 using Netipam.Data;
-using MudBlazor;
 using Netipam.Helpers;
 
 namespace Netipam.Api;
@@ -9,24 +8,6 @@ public sealed class TaxonomyApi : IApiModule
 {
     public sealed record LocationRequest(string? Name, string? Description);
     public sealed record ClientTypeRequest(string? Name, string? Description, string? Icon, bool IsDevice, bool IsHost);
-
-        private static readonly (string Label, string Svg)[] IconOptions =
-    {
-        ("Router/Gateway", Icons.Material.Filled.Router),
-        ("Switch", Icons.Material.Filled.SettingsEthernet),
-        ("Wireless AP", Icons.Material.Filled.Wifi),
-        ("Server", Icons.Material.Filled.Dns),
-        ("NAS/Storage", Icons.Material.Filled.Storage),
-        ("Camera", Icons.Material.Filled.Videocam),
-        ("NVR", Icons.Material.Filled.VideoLibrary),
-        ("PC", Icons.Material.Filled.Computer),
-        ("Laptop", Icons.Material.Filled.Laptop),
-        ("Phone", Icons.Material.Filled.PhoneIphone),
-        ("Tablet", Icons.Material.Filled.TabletMac),
-        ("Printer", Icons.Material.Filled.Print),
-        ("VM/Container", Icons.Material.Filled.Memory),
-        ("IoT/Device", Icons.Material.Filled.Devices),
-    };
 
     public void Map(RouteGroupBuilder api)
     {
@@ -167,14 +148,14 @@ public sealed class TaxonomyApi : IApiModule
         });
 
         api.MapGet("/client-types/icons", () =>
-            Results.Ok(IconOptions.Select(o => new { label = o.Label, svg = o.Svg })));
+            Results.Ok(IconOptions.All.Select(o => new { label = o.Label, svg = o.Svg })));
 
         api.MapPost("/client-types", async (ClientTypeRequest req, AppDbContext db, CancellationToken ct) =>
         {
             var name = req.Name?.Trim();
             if (string.IsNullOrEmpty(name)) return Results.BadRequest(new { error = "Name is required." });
             var icon = Clean(req.Icon);
-            if (icon is not null && !IconOptions.Any(o => o.Svg == icon))
+            if (icon is not null && !IconOptions.IsKnown(icon))
                 return Results.BadRequest(new { error = "Unknown icon." });
             if (Validate(name, Clean(req.Description), icon) is { } bad) return bad;
             if (await db.ClientTypes.AnyAsync(t => t.Name.ToLower() == name.ToLower(), ct))
@@ -196,7 +177,7 @@ public sealed class TaxonomyApi : IApiModule
             var name = req.Name?.Trim();
             if (string.IsNullOrEmpty(name)) return Results.BadRequest(new { error = "Name is required." });
             var icon = Clean(req.Icon);
-            if (icon is not null && icon != e.Icon && !IconOptions.Any(o => o.Svg == icon))
+            if (icon is not null && icon != e.Icon && !IconOptions.IsKnown(icon))
                 return Results.BadRequest(new { error = "Unknown icon." });
             if (Validate(name, Clean(req.Description), icon != e.Icon ? icon : null) is { } bad) return bad;
             if (await db.ClientTypes.AnyAsync(t => t.Id != id && t.Name.ToLower() == name.ToLower(), ct))

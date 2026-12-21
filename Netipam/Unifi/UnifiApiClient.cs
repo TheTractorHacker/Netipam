@@ -62,8 +62,10 @@ public sealed class UnifiApiClient
 
         if (string.IsNullOrWhiteSpace(baseUrl))
             throw new InvalidOperationException("UniFi Base URL is not set (Settings → UniFi Connection).");
-        if (!Uri.TryCreate(baseUrl, UriKind.Absolute, out var baseUri))
-            throw new InvalidOperationException($"UniFi Base URL is invalid: '{baseUrl}'");
+        var urlError = RemoteEndpointGuard.ValidateBaseUrl(baseUrl, "UniFi");
+        if (urlError is not null)
+            throw new InvalidOperationException($"{urlError} Fix it in Settings -> UniFi Connection.");
+        var baseUri = new Uri(baseUrl, UriKind.Absolute);
         if (authMode == "ApiKey")
         {
             if (string.IsNullOrWhiteSpace(apiKey))
@@ -129,7 +131,9 @@ public sealed class UnifiApiClient
 
             if (!resp.IsSuccessStatusCode)
             {
-                var body = await SafeReadBodyAsync(resp, ct);
+                // The body is logged (truncated) for diagnostics but never returned to the client.
+                var body = await RemoteEndpointGuard.ReadLogSnippetAsync(resp.Content, ct);
+                _logger.LogWarning("UniFi login failed with {Status}. Body: {Body}", (int)resp.StatusCode, body);
 
                 if (resp.StatusCode == HttpStatusCode.Forbidden)
                 {
@@ -138,10 +142,7 @@ public sealed class UnifiApiClient
                         ForbiddenCooldown.TotalSeconds);
                 }
 
-                throw new HttpRequestException(
-                    $"UniFi login failed: {(int)resp.StatusCode} {resp.ReasonPhrase}. Body: {body}",
-                    null,
-                    resp.StatusCode);
+                throw new HttpRequestException(LoginFailureMessage(resp.StatusCode), null, resp.StatusCode);
             }
 
             if (resp.Headers.TryGetValues("X-CSRF-Token", out var values))
@@ -238,11 +239,13 @@ public sealed class UnifiApiClient
 
         req.Headers.TryAddWithoutValidation("Accept", "application/json");
 
-        using var resp = await SendFriendlyAsync(() => _http.SendAsync(req, ct), url, ct);
+        await RemoteEndpointGuard.EnsureHostAllowedAsync(url, "UniFi", ct);
+        using var resp = await SendFriendlyAsync(() => _http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct), url, ct);
 
         if (!resp.IsSuccessStatusCode)
         {
-            var body = await SafeReadBodyAsync(resp, ct);
+            var body = await RemoteEndpointGuard.ReadLogSnippetAsync(resp.Content, ct);
+            _logger.LogWarning("UniFi GET {Path} failed with {Status}. Body: {Body}", url.AbsolutePath, (int)resp.StatusCode, body);
 
             if (resp.StatusCode == HttpStatusCode.Forbidden)
             {
@@ -250,14 +253,20 @@ public sealed class UnifiApiClient
                 _logger.LogWarning("UniFi GET returned 403; cooldown applied for {Seconds}s.", ForbiddenCooldown.TotalSeconds);
             }
 
-            throw new HttpRequestException(
-                $"UniFi GET failed: {(int)resp.StatusCode} {resp.ReasonPhrase} for {url}. Body: {body}",
-                null,
-                resp.StatusCode);
+            throw new HttpRequestException(RequestFailureMessage(resp.StatusCode, cfg), null, resp.StatusCode);
         }
 
-        await using var stream = await resp.Content.ReadAsStreamAsync(ct);
-        return await JsonDocument.ParseAsync(stream, cancellationToken: ct);
+        var bytes = await RemoteEndpointGuard.ReadCappedAsync(resp.Content, MaxResponseBytes, "UniFi", ct);
+        try
+        {
+            return JsonDocument.Parse(bytes);
+        }
+        catch (JsonException ex)
+        {
+            _logger.LogWarning(ex, "UniFi GET {Path} returned a non-JSON body.", url.AbsolutePath);
+            throw new InvalidOperationException(
+                "UniFi returned a response that is not JSON. Check that the Access URL points at the UniFi console or Network application.");
+        }
     }
 
     private async Task<HttpResponseMessage> LoginWithFallbackAsync(UnifiRuntime cfg, CancellationToken ct)
@@ -265,7 +274,8 @@ public sealed class UnifiApiClient
         var body = new { username = cfg.Username, password = cfg.Password, remember = true };
 
         var uosUri = new Uri(cfg.BaseUri, "/api/auth/login");
-        var resp = await SendFriendlyAsync(() => _http.PostAsJsonAsync(uosUri, body, ct), uosUri, ct);
+        await RemoteEndpointGuard.EnsureHostAllowedAsync(uosUri, "UniFi", ct);
+        var resp = await SendFriendlyAsync(() => PostJsonAsync(uosUri, body, ct), uosUri, ct);
 
         if (resp.IsSuccessStatusCode)
         {
@@ -277,7 +287,7 @@ public sealed class UnifiApiClient
         if (resp.StatusCode == HttpStatusCode.NotFound)
         {
             var legacyUri = new Uri(cfg.BaseUri, "/api/login");
-            var legacy = await SendFriendlyAsync(() => _http.PostAsJsonAsync(legacyUri, body, ct), legacyUri, ct);
+            var legacy = await SendFriendlyAsync(() => PostJsonAsync(legacyUri, body, ct), legacyUri, ct);
             if (legacy.IsSuccessStatusCode)
             {
                 resp.Dispose();
@@ -319,19 +329,43 @@ public sealed class UnifiApiClient
         }
     }
 
-    private static async Task<string> SafeReadBodyAsync(HttpResponseMessage resp, CancellationToken ct)
+    // Known-client lists on big sites can be tens of MB; anything far beyond that is not a UniFi controller.
+    private const long MaxResponseBytes = 64L * 1024 * 1024;
+
+    private Task<HttpResponseMessage> PostJsonAsync(Uri uri, object body, CancellationToken ct)
     {
-        try
-        {
-            var s = await resp.Content.ReadAsStringAsync(ct);
-            if (string.IsNullOrWhiteSpace(s)) return "(empty)";
-            return s.Length <= 600 ? s : s[..600] + "…";
-        }
-        catch
-        {
-            return "(unreadable body)";
-        }
+        // Headers-only completion so a hostile endpoint cannot make us buffer an unbounded body.
+        var req = new HttpRequestMessage(HttpMethod.Post, uri) { Content = JsonContent.Create(body) };
+        return _http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct);
     }
+
+    private static string LoginFailureMessage(HttpStatusCode code) => code switch
+    {
+        HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden =>
+            $"UniFi login failed ({RemoteEndpointGuard.StatusText(code)}): the controller rejected the username or password. " +
+            "On UniFi OS consoles (UDM, UCG, Cloud Key Gen2+) use a local account (not a UI.com cloud login) with MFA disabled, " +
+            "or switch Auth mode to API key.",
+        HttpStatusCode.TooManyRequests =>
+            "UniFi login failed (429 Too Many Requests): the controller is rate-limiting logins. Wait a few minutes and try again.",
+        HttpStatusCode.NotFound =>
+            "UniFi login failed (404 Not Found): no UniFi login endpoint at this URL. Check the Access URL and port " +
+            "(UniFi OS uses 443, a self-hosted Network Application uses 8443).",
+        _ => $"UniFi login failed ({RemoteEndpointGuard.StatusText(code)}).",
+    };
+
+    private static string RequestFailureMessage(HttpStatusCode code, UnifiRuntime cfg) => code switch
+    {
+        HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden when cfg.AuthMode == "ApiKey" =>
+            $"UniFi request failed ({RemoteEndpointGuard.StatusText(code)}): the controller rejected the API key.",
+        HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden =>
+            $"UniFi request failed ({RemoteEndpointGuard.StatusText(code)}): the account is not allowed to read Network data. " +
+            "Give it at least view-only access to the Network application.",
+        HttpStatusCode.NotFound =>
+            $"UniFi request failed (404 Not Found): check the site name ('{cfg.Site}') and that the URL points at the UniFi console.",
+        HttpStatusCode.TooManyRequests =>
+            "UniFi request failed (429 Too Many Requests): the controller is rate-limiting requests. Try again shortly.",
+        _ => $"UniFi request failed ({RemoteEndpointGuard.StatusText(code)}).",
+    };
 
     public async Task<JsonDocument> GetDevicesAsync(CancellationToken ct = default)
     {

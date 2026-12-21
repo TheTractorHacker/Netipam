@@ -1,9 +1,5 @@
-﻿using Microsoft.AspNetCore.Components.Authorization;
-using Microsoft.AspNetCore.Components.Server;
-using Microsoft.AspNetCore.Identity;
+﻿using Microsoft.AspNetCore.Identity;
 using Microsoft.EntityFrameworkCore;
-using MudBlazor.Services;
-using Netipam.Components;
 using Netipam.Data;
 using Netipam.Api;
 using Netipam.Proxmox;
@@ -11,7 +7,6 @@ using Netipam.Services;
 using Netipam.Unifi;
 using System.Net;
 using Microsoft.AspNetCore.DataProtection;
-using Microsoft.AspNetCore.Mvc;
 
 var builder = WebApplication.CreateBuilder(args);
 
@@ -25,14 +20,9 @@ builder.Services.AddSingleton<PingStatusService>();
 builder.Services.AddSingleton<NetworkScanService>();
 builder.Services.AddHostedService<UnifiOnlineStatusUpdater>();
 builder.Services.AddHostedService<ProxmoxHostMappingUpdater>();
-builder.Services.AddScoped<UiSessionStateService>();
 builder.Services.AddScoped<DatabaseResetService>();
 builder.Services.AddScoped<BackupService>();
 
-builder.Services.AddRazorComponents()
-    .AddInteractiveServerComponents();
-
-builder.Services.AddMudServices();
 // Persist DataProtection keys so auth cookies survive restarts (Docker: mount /data/keys)
 builder.Services.AddDataProtection()
     .PersistKeysToFileSystem(new DirectoryInfo("/data/keys"))
@@ -96,7 +86,7 @@ builder.Services.AddDbContext<AppDbContext>(ConfigureDb,
 builder.Services.AddDbContextFactory<AppDbContext>(ConfigureDb);
 
 // --------------------
-// Identity / Auth (Blazor-only UI)
+// Identity / Auth (cookie sign-in used by the React app and the download endpoints)
 // --------------------
 builder.Services
     .AddIdentity<ApplicationUser, IdentityRole>(options =>
@@ -117,23 +107,26 @@ builder.Services
     .AddEntityFrameworkStores<AppDbContext>()
     .AddDefaultTokenProviders();
 
-// Validate the security stamp on every request so role changes, password resets and
-// user deletion take effect immediately (and cookie roles are refreshed).
-builder.Services.Configure<SecurityStampValidatorOptions>(o => o.ValidationInterval = TimeSpan.Zero);
+// Re-check the security stamp (and reload roles) once a minute, so a role change, password reset or
+// user deletion reaches an existing session within a minute without a database hit on every request.
+builder.Services.Configure<SecurityStampValidatorOptions>(o => o.ValidationInterval = TimeSpan.FromMinutes(1));
 
-// Force any auth “challenge” redirect to our Blazor login page
 builder.Services.ConfigureApplicationCookie(options =>
 {
-    options.LoginPath = "/login";
-    options.AccessDeniedPath = "/login";
+    options.Cookie.HttpOnly = true;
+    options.Cookie.SameSite = SameSiteMode.Lax;
+    options.Cookie.SecurePolicy = CookieSecurePolicy.SameAsRequest;
+    options.LoginPath = "/app/";
+    options.AccessDeniedPath = "/app/";
 
-    // API calls get a 401/403 instead of a redirect to the login page.
+    // API calls get a 401/403. Browser downloads (/export, /backup/export) go to the React app, which shows
+    // its sign-in page when needed. No returnUrl is passed along, so there is nothing to open-redirect.
     options.Events.OnRedirectToLogin = ctx =>
     {
         if (ctx.Request.Path.StartsWithSegments("/api"))
             ctx.Response.StatusCode = StatusCodes.Status401Unauthorized;
         else
-            ctx.Response.Redirect(ctx.RedirectUri);
+            ctx.Response.Redirect("/app/");
         return Task.CompletedTask;
     };
     options.Events.OnRedirectToAccessDenied = ctx =>
@@ -141,14 +134,10 @@ builder.Services.ConfigureApplicationCookie(options =>
         if (ctx.Request.Path.StartsWithSegments("/api"))
             ctx.Response.StatusCode = StatusCodes.Status403Forbidden;
         else
-            ctx.Response.Redirect(ctx.RedirectUri);
+            ctx.Response.Redirect("/app/");
         return Task.CompletedTask;
     };
 });
-
-// Blazor auth state integration
-builder.Services.AddCascadingAuthenticationState();
-builder.Services.AddScoped<AuthenticationStateProvider, ServerAuthenticationStateProvider>();
 
 // Authorization policies
 builder.Services.AddAuthorization(options =>
@@ -174,6 +163,9 @@ builder.Services.AddHttpClient<UnifiApiClient>()
         // Short connect timeout so a firewalled or wrong address fails in seconds, not 20.
         return new SocketsHttpHandler
         {
+            // Never follow a redirect: the controller URL is configured, and following one could send
+            // the UniFi credentials somewhere else.
+            AllowAutoRedirect = false,
             CookieContainer = new CookieContainer(),
             UseCookies = true,
             ConnectTimeout = TimeSpan.FromSeconds(5),
@@ -190,6 +182,8 @@ builder.Services.AddHttpClient<ProxmoxApiClient>()
         // Short connect timeout so an unroutable host fails in seconds, not 100.
         return new SocketsHttpHandler
         {
+            // Never follow a redirect (it could carry the API token to another host).
+            AllowAutoRedirect = false,
             ConnectTimeout = TimeSpan.FromSeconds(5),
             SslOptions = new System.Net.Security.SslClientAuthenticationOptions
             {
@@ -198,24 +192,42 @@ builder.Services.AddHttpClient<ProxmoxApiClient>()
         };
     });
 
-// Per-IP throttle for sign-in attempts (guards /api/auth/login).
+// Paths (other than /api/auth/login, which has its own "login" policy) that check or set a password.
+var passwordPaths = new[] { "/api/auth/setup", "/api/account/password", "/api/settings/restore", "/api/settings/reset" };
+System.Threading.RateLimiting.FixedWindowRateLimiterOptions LoginWindow() => new()
+{
+    PermitLimit = 20,
+    Window = TimeSpan.FromMinutes(1),
+    QueueLimit = 0
+};
+
+// Per-IP throttle for anything that checks a password: "login" on /api/auth/login, and the same
+// window (as a global limiter, so the API modules need no change) for the paths above.
 builder.Services.AddRateLimiter(o =>
 {
+    o.GlobalLimiter = System.Threading.RateLimiting.PartitionedRateLimiter.Create<HttpContext, string>(ctx =>
+    {
+        var path = ctx.Request.Path;
+        if (!HttpMethods.IsGet(ctx.Request.Method) && !HttpMethods.IsHead(ctx.Request.Method)
+            && passwordPaths.Any(p => path.Equals(p, StringComparison.OrdinalIgnoreCase)))
+        {
+            return System.Threading.RateLimiting.RateLimitPartition.GetFixedWindowLimiter(
+                "pw:" + (ctx.Connection.RemoteIpAddress?.ToString() ?? "unknown"), _ => LoginWindow());
+        }
+        return System.Threading.RateLimiting.RateLimitPartition.GetNoLimiter("none");
+    });
     o.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
     o.OnRejected = async (ctx, ct) =>
     {
         ctx.HttpContext.Response.StatusCode = StatusCodes.Status429TooManyRequests;
-        await ctx.HttpContext.Response.WriteAsJsonAsync(new { ok = false, error = "Too many sign-in attempts from this address. Wait a minute and try again." }, ct);
+        await ctx.HttpContext.Response.WriteAsJsonAsync(new { ok = false, error = "Too many password attempts from this address. Wait a minute and try again." }, ct);
     };
     o.AddPolicy("login", ctx => System.Threading.RateLimiting.RateLimitPartition.GetFixedWindowLimiter(
         ctx.Connection.RemoteIpAddress?.ToString() ?? "unknown",
-        _ => new System.Threading.RateLimiting.FixedWindowRateLimiterOptions
-        {
-            PermitLimit = 20,
-            Window = TimeSpan.FromMinutes(1),
-            QueueLimit = 0
-        }));
+        _ => LoginWindow()));
 });
+
+builder.Services.AddResponseCompression(o => o.EnableForHttps = true);
 
 var app = builder.Build();
 
@@ -248,41 +260,104 @@ if (builder.Configuration.GetValue<bool>("Netipam:AutoMigrate"))
 
 await IdentitySeed.EnsureSeededAsync(app.Services, app.Configuration);
 
-// /api always answers with JSON (never the Blazor error page), in every environment.
-app.UseWhen(
-    ctx => ctx.Request.Path.StartsWithSegments("/api"),
-    branch => branch.UseExceptionHandler(handler => handler.Run(async ctx =>
+// Security headers on every response (API, static files, downloads, redirects, errors).
+// The built React app loads one module script and one stylesheet from /app/assets and has no inline
+// script. 'unsafe-inline' for styles covers React style={} props and inline SVG markup for client-type icons.
+const string contentSecurityPolicy =
+    "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; " +
+    "font-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; " +
+    "frame-ancestors 'none'";
+app.Use(async (context, next) =>
+{
+    context.Response.OnStarting(() =>
     {
-        var ex = ctx.Features.Get<Microsoft.AspNetCore.Diagnostics.IExceptionHandlerFeature>()?.Error;
-        if (ex is Microsoft.EntityFrameworkCore.DbUpdateException)
-        {
-            // Unique-key / foreign-key violations: surface as a conflict instead of a crash.
-            ctx.Response.StatusCode = StatusCodes.Status409Conflict;
-            await ctx.Response.WriteAsJsonAsync(new { error = "That change conflicts with existing data (a duplicate name, or the item is in use)." });
-            return;
-        }
-        ctx.Response.StatusCode = StatusCodes.Status500InternalServerError;
+        var h = context.Response.Headers;
+        h["X-Content-Type-Options"] = "nosniff";
+        h["X-Frame-Options"] = "DENY";
+        h["Referrer-Policy"] = "same-origin";
+        h["Content-Security-Policy"] = contentSecurityPolicy;
+        h["Cross-Origin-Opener-Policy"] = "same-origin";
+        return Task.CompletedTask;
+    });
+    await next();
+});
+
+// Plain responses for unhandled errors: JSON on /api, a short text message elsewhere. Never exception details.
+app.UseExceptionHandler(handler => handler.Run(async ctx =>
+{
+    var ex = ctx.Features.Get<Microsoft.AspNetCore.Diagnostics.IExceptionHandlerFeature>()?.Error;
+    var isApi = ctx.Request.Path.StartsWithSegments("/api");
+    if (ex is Microsoft.EntityFrameworkCore.DbUpdateException && isApi)
+    {
+        // Unique-key / foreign-key violations: surface as a conflict instead of a crash.
+        ctx.Response.StatusCode = StatusCodes.Status409Conflict;
+        await ctx.Response.WriteAsJsonAsync(new { error = "That change conflicts with existing data (a duplicate name, or the item is in use)." });
+        return;
+    }
+    ctx.Response.StatusCode = StatusCodes.Status500InternalServerError;
+    if (isApi)
         await ctx.Response.WriteAsJsonAsync(new { error = "Unexpected server error. Check the Netipam logs for details." });
-    })));
+    else
+        await ctx.Response.WriteAsync("Unexpected server error. Check the Netipam logs for details.");
+}));
 
 if (!app.Environment.IsDevelopment())
-{
-    app.UseWhen(
-        ctx => !ctx.Request.Path.StartsWithSegments("/api"),
-        branch => branch.UseExceptionHandler("/Error", createScopeForErrors: true));
     app.UseHsts();
-}
 
-// Branded not-found page for the Blazor UI only; /api keeps plain status codes for API clients.
-app.UseWhen(
-    ctx => !ctx.Request.Path.StartsWithSegments("/api"),
-    branch => branch.UseStatusCodePagesWithReExecute("/not-found", createScopeForStatusCodePages: true));
 app.UseHttpsRedirection();
 
-app.UseStaticFiles();
+// CSRF: a state-changing request from a browser must come from this site. Browsers send Sec-Fetch-Site
+// and/or Origin; non-browser clients (scripts, curl) send neither and are let through (they still need the
+// auth cookie). Origin is compared with the Host header, so a reverse proxy that preserves Host works.
+static int DefaultPort(string scheme) => string.Equals(scheme, "https", StringComparison.OrdinalIgnoreCase) ? 443 : 80;
+static bool IsSameOrigin(HttpRequest request, string origin)
+{
+    if (!Uri.TryCreate(origin, UriKind.Absolute, out var o) || (o.Scheme != Uri.UriSchemeHttp && o.Scheme != Uri.UriSchemeHttps))
+        return false; // includes the literal "null" origin
+    var host = request.Host;
+    if (!host.HasValue || !string.Equals(o.Host, host.Host, StringComparison.OrdinalIgnoreCase))
+        return false;
+    // Host without a port means the default port of whatever scheme the browser used (TLS may end at a proxy).
+    return host.Port is int p ? o.Port == p : o.Port == DefaultPort(o.Scheme);
+}
+app.Use(async (context, next) =>
+{
+    var req = context.Request;
+    if (!HttpMethods.IsGet(req.Method) && !HttpMethods.IsHead(req.Method) &&
+        !HttpMethods.IsOptions(req.Method) && !HttpMethods.IsTrace(req.Method))
+    {
+        var site = req.Headers["Sec-Fetch-Site"].ToString();
+        var origin = req.Headers.Origin.ToString();
+        var crossSite = (site.Length > 0 && site != "same-origin" && site != "none")
+                        || (origin.Length > 0 && !IsSameOrigin(req, origin));
+        if (crossSite)
+        {
+            context.Response.StatusCode = StatusCodes.Status403Forbidden;
+            await context.Response.WriteAsJsonAsync(new { error = "Cross-site request blocked." });
+            return;
+        }
+    }
+    await next();
+});
 
-// The React app is the primary UI. Every classic page path that the React app also serves
-// (bookmarks, links opened in a new tab, old redirects) is sent to its /app equivalent.
+app.UseResponseCompression();
+var spaFiles = new StaticFileOptions
+{
+    // Vite puts a content hash in every file name under /app/assets, so those never change.
+    // index.html must be revalidated or a browser keeps the old app after an upgrade.
+    OnPrepareResponse = ctx =>
+    {
+        if (ctx.Context.Request.Path.StartsWithSegments("/app"))
+            ctx.Context.Response.Headers.CacheControl = ctx.Context.Request.Path.StartsWithSegments("/app/assets")
+                ? "public,max-age=31536000,immutable"
+                : "no-cache";
+    }
+};
+app.UseStaticFiles(spaFiles);
+
+// The React app at /app is the only UI. Any other GET that is not the API, a download, the health check or
+// a static file (served above) goes to the React app: classic page paths (bookmarks, old links) map to
+// their /app equivalent, everything else to /app/.
 var reactPages = new System.Text.RegularExpressions.Regex(
     @"^/(about|access-panel|account/password|admin/users|alerts/(discovery|firmware|offline)|clients(/offline)?|client-types|" +
     @"devices(/\d+/history)?|hosts|ip-history|locations(/\d+/devices)?|logs|racks(/view(/\d+)?)?|search|settings|" +
@@ -290,19 +365,22 @@ var reactPages = new System.Text.RegularExpressions.Regex(
     System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.Compiled);
 app.Use(async (context, next) =>
 {
-    if (HttpMethods.IsGet(context.Request.Method))
+    var req = context.Request;
+    if (HttpMethods.IsGet(req.Method) || HttpMethods.IsHead(req.Method))
     {
-        var path = context.Request.Path.Value ?? "/";
-        if (path == "/" ||
-            path.Equals("/login", StringComparison.OrdinalIgnoreCase) ||
-            path.Equals("/setup", StringComparison.OrdinalIgnoreCase))
+        var path = req.Path;
+        var passThrough =
+            path.StartsWithSegments("/api", StringComparison.OrdinalIgnoreCase) ||
+            path.StartsWithSegments("/app", StringComparison.OrdinalIgnoreCase) ||
+            path.StartsWithSegments("/export", StringComparison.OrdinalIgnoreCase) ||
+            path.Equals("/backup/export", StringComparison.OrdinalIgnoreCase) ||
+            path.Equals("/health", StringComparison.OrdinalIgnoreCase);
+        if (!passThrough)
         {
-            context.Response.Redirect("/app/");
-            return;
-        }
-        if (reactPages.IsMatch(path))
-        {
-            context.Response.Redirect("/app" + path.TrimEnd('/') + context.Request.QueryString);
+            var value = path.Value ?? "/";
+            context.Response.Redirect(reactPages.IsMatch(value)
+                ? "/app" + value.TrimEnd('/') + req.QueryString
+                : "/app/");
             return;
         }
     }
@@ -310,45 +388,9 @@ app.Use(async (context, next) =>
 });
 app.UseRouting();
 
-// If no users exist yet, force setup flow
-app.Use(async (context, next) =>
-{
-    var path = context.Request.Path;
-    if (path.StartsWithSegments("/setup", StringComparison.OrdinalIgnoreCase) ||
-        path.StartsWithSegments("/auth/setup", StringComparison.OrdinalIgnoreCase) ||
-        path.StartsWithSegments("/health", StringComparison.OrdinalIgnoreCase) ||
-        path.StartsWithSegments("/api", StringComparison.OrdinalIgnoreCase) ||
-        path.StartsWithSegments("/app", StringComparison.OrdinalIgnoreCase) ||
-        path.StartsWithSegments("/_blazor", StringComparison.OrdinalIgnoreCase) ||
-        path.StartsWithSegments("/_framework", StringComparison.OrdinalIgnoreCase) ||
-        path.StartsWithSegments("/css", StringComparison.OrdinalIgnoreCase) ||
-        path.StartsWithSegments("/js", StringComparison.OrdinalIgnoreCase) ||
-        path.StartsWithSegments("/lib", StringComparison.OrdinalIgnoreCase) ||
-        path.StartsWithSegments("/images", StringComparison.OrdinalIgnoreCase) ||
-        path.StartsWithSegments("/favicon", StringComparison.OrdinalIgnoreCase) ||
-        Path.HasExtension(path))
-    {
-        await next();
-        return;
-    }
-
-    using var scope = app.Services.CreateScope();
-    var userMgr = scope.ServiceProvider.GetRequiredService<UserManager<ApplicationUser>>();
-    if (!await userMgr.Users.AnyAsync())
-    {
-        context.Response.Redirect("/setup");
-        return;
-    }
-
-    await next();
-});
-
-// Auth middleware (REQUIRED)
 app.UseRateLimiter();
 app.UseAuthentication();
 app.UseAuthorization();
-
-app.UseAntiforgery();
 
 // --------------------
 // Export endpoints
@@ -386,7 +428,7 @@ app.MapGet("/export/subnets/{subnetId:int}/ips.xlsx", async (int subnetId, Excel
 });
 
 // Health endpoint for orchestrators
-app.MapGet("/health", async (AppDbContext db, CancellationToken ct) =>
+app.MapGet("/health", async (AppDbContext db, ILogger<AppDbContext> logger, CancellationToken ct) =>
 {
     try
     {
@@ -394,9 +436,11 @@ app.MapGet("/health", async (AppDbContext db, CancellationToken ct) =>
         await db.Database.ExecuteSqlRawAsync("SELECT 1;", ct);
         return Results.Ok(new { status = "ok" });
     }
-    catch (Exception ex)
+    catch (Exception ex) when (ex is not OperationCanceledException)
     {
-        return Results.Problem(ex.Message);
+        // Details go to the log only; /health is anonymous.
+        logger.LogWarning(ex, "Health check failed");
+        return Results.Json(new { status = "unhealthy" }, statusCode: StatusCodes.Status503ServiceUnavailable);
     }
 }).AllowAnonymous();
 
@@ -442,107 +486,8 @@ app.MapGet("/backup/export", async (BackupService backup, CancellationToken ct) 
     return Results.File(bytes, "application/json", $"Netipam-Backup-{stamp}.json");
 }).RequireAuthorization("AdminOnly");
 
-app.MapPost("/backup/import", async (HttpRequest request, BackupService backup, CancellationToken ct) =>
-{
-    if (!request.HasFormContentType)
-        return Results.BadRequest("Invalid content type.");
-
-    var form = await request.ReadFormAsync(ct);
-    var file = form.Files.GetFile("file") ?? form.Files.FirstOrDefault();
-    if (file is null || file.Length == 0)
-        return Results.BadRequest("Backup file is missing.");
-
-    if (file.Length > 1024L * 1024L * 200L)
-        return Results.BadRequest("Backup file is too large.");
-
-    await using var stream = file.OpenReadStream();
-    var deleted = await backup.ImportAsync(stream, ct);
-    return Results.Ok(new { deleted });
-})
-.RequireAuthorization("AdminOnly")
-.DisableAntiforgery();
-
-app.MapPost("/auth/login", async (
-    HttpContext http,
-    SignInManager<ApplicationUser> signInManager,
-    [FromForm] string username,
-    [FromForm] string password,
-    [FromForm] bool rememberMe,
-    [FromForm] string? returnUrl) =>
-{
-    returnUrl = string.IsNullOrWhiteSpace(returnUrl) ? "/" : returnUrl;
-
-    // Only allow local redirects (prevents open redirect)
-    if (!Uri.TryCreate(returnUrl, UriKind.Relative, out _))
-        returnUrl = "/";
-
-    var result = await signInManager.PasswordSignInAsync(username, password, rememberMe, lockoutOnFailure: true);
-
-    if (result.Succeeded)
-        return Results.LocalRedirect(returnUrl);
-
-    // bounce back with an error flag
-    var ru = Uri.EscapeDataString(returnUrl);
-    return Results.LocalRedirect($"/login?error=1&returnUrl={ru}");
-})
-.AllowAnonymous()
-.DisableAntiforgery(); // keep simple for now; you can enable antiforgery later
-
-app.MapPost("/auth/setup", async (
-    UserManager<ApplicationUser> userMgr,
-    RoleManager<IdentityRole> roleMgr,
-    [FromForm] string username,
-    [FromForm] string password,
-    [FromForm] string confirmPassword) =>
-{
-    if (await userMgr.Users.AnyAsync())
-        return Results.Redirect("/login");
-
-    username = (username ?? "").Trim();
-    if (string.IsNullOrWhiteSpace(username))
-        return Results.LocalRedirect("/setup?error=" + Uri.EscapeDataString("Username is required."));
-
-    if (string.IsNullOrWhiteSpace(password))
-        return Results.LocalRedirect("/setup?error=" + Uri.EscapeDataString("Password is required."));
-
-    if (!string.Equals(password, confirmPassword, StringComparison.Ordinal))
-        return Results.LocalRedirect("/setup?error=" + Uri.EscapeDataString("Passwords do not match."));
-
-    if (!await roleMgr.RoleExistsAsync("Admin"))
-        await roleMgr.CreateAsync(new IdentityRole("Admin"));
-
-    var user = new ApplicationUser
-    {
-        UserName = username,
-        Email = null,
-        EmailConfirmed = true
-    };
-
-    var create = await userMgr.CreateAsync(user, password);
-    if (!create.Succeeded)
-    {
-        var msg = string.Join(" | ", create.Errors.Select(e => e.Description));
-        return Results.LocalRedirect("/setup?error=" + Uri.EscapeDataString(msg));
-    }
-
-    await userMgr.AddToRoleAsync(user, "Admin");
-    return Results.Redirect("/login");
-})
-.AllowAnonymous()
-.DisableAntiforgery();
-
-app.MapGet("/auth/logout", async (SignInManager<ApplicationUser> signInManager) =>
-{
-    await signInManager.SignOutAsync();
-    return Results.Redirect("/login");
-});
-
 // React front end (built from /web into wwwroot/app). Client-side routes fall back to index.html.
 app.MapNetipamApi();
-app.MapFallbackToFile("/app/{*path}", "app/index.html").AllowAnonymous();
-
-app.MapStaticAssets();
-app.MapRazorComponents<App>()
-    .AddInteractiveServerRenderMode();
+app.MapFallbackToFile("/app/{*path}", "app/index.html", spaFiles).AllowAnonymous();
 
 app.Run();

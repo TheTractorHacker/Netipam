@@ -25,7 +25,7 @@ public sealed class AuthApi : IApiModule
         {
             await signIn.SignOutAsync();
             return Results.Ok(new { ok = true });
-        }).AllowAnonymous();
+        }).RequireAuthorization();
 
         api.MapGet("/auth/me", (HttpContext http) =>
         {

@@ -1,5 +1,6 @@
 using Microsoft.EntityFrameworkCore;
 using Netipam.Data;
+using Netipam.Helpers;
 using Netipam.Services;
 using Netipam.Unifi;
 
@@ -143,8 +144,16 @@ public sealed class AlertsApi : IApiModule
         }).RequireAuthorization("CanEdit");
 
         // Adopt the discovered client as a Device row (optionally with edited fields), then acknowledge.
-        api.MapPost("/alerts/discovery/{id:int}/add", async (int id, AddDiscoveryRequest? req, AppDbContext db, CancellationToken ct) =>
+        api.MapPost("/alerts/discovery/{id:int}/add", async (int id, HttpRequest http, AppDbContext db, CancellationToken ct) =>
         {
+            // The plain "Add" button posts no body at all; a declared body parameter would not match that request.
+            AddDiscoveryRequest? req = null;
+            if (http.HasJsonContentType())
+            {
+                try { req = await http.ReadFromJsonAsync<AddDiscoveryRequest>(ct); }
+                catch (System.Text.Json.JsonException) { return Results.BadRequest(new { error = "Invalid request body." }); }
+            }
+
             var alert = await db.ClientDiscoveryAlerts.FirstOrDefaultAsync(a => a.Id == id, ct);
             if (alert is null) return Results.NotFound(new { error = "Alert not found." });
 
@@ -170,12 +179,14 @@ public sealed class AlertsApi : IApiModule
             };
             device.SubnetId = await SubnetResolver.ResolveSubnetIdForIpAsync(db, device.IpAddress);
 
-            var exists = await db.Devices.AnyAsync(d => d.MacAddress == device.MacAddress, ct);
+            var exists = await db.Devices.AnyAsync(d => d.MacAddress == device.MacAddress, ct)
+                         || (DeviceRules.CanonicalMac(mac) is { } known && await DeviceRules.MacOwnerAsync(db, known, 0, ct) is not null);
             if (!exists) db.Devices.Add(device);
 
             alert.IsAcknowledged = true;
             alert.AcknowledgedAtUtc = DateTime.UtcNow;
             await db.SaveChangesAsync(ct);
+            if (!exists) await IpHistoryHelper.TrackAndSaveAsync(db, new[] { device }, alert.Source ?? "Discovery", ct);
             return Results.Ok(new { ok = true, created = !exists });
         }).RequireAuthorization("CanEdit");
 
@@ -249,7 +260,8 @@ public sealed class AlertsApi : IApiModule
                 if (subnetName is null) return Results.NotFound(new { error = "Subnet not found." });
             }
 
-            var q = db.Devices.AsNoTracking().Where(d => d.IsStatusTracked && !d.IsOnline);
+            // Same filter as the dashboard's offline count.
+            var q = db.Devices.AsNoTracking().Where(d => d.IsStatusTracked && !d.IsOnline && !d.IgnoreOffline);
             if (subnetId is not null) q = q.Where(d => d.SubnetId == subnetId);
 
             var rows = await q.OrderBy(d => d.Name).Select(d => new

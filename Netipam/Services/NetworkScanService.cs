@@ -6,6 +6,7 @@ using System.Globalization;
 using System.Net.Sockets;
 using Microsoft.EntityFrameworkCore;
 using Netipam.Data;
+using Netipam.Helpers;
 
 namespace Netipam.Services;
 
@@ -56,7 +57,6 @@ public sealed class NetworkScanService
         public int[] Ports = Array.Empty<int>();
         public string? Error;
         public uint First, Last;
-        public Dictionary<uint, KnownDevice> Known = new();
         public ConcurrentDictionary<uint, HostResult> Results = new();
         public CancellationTokenSource Cts = new();
         public SemaphoreSlim? Gate, DnsGate;
@@ -114,6 +114,13 @@ public sealed class NetworkScanService
     public static (uint first, uint last) HostRange(IpCidr.CidrInfo info) =>
         info.PrefixLength >= 31 ? (info.NetworkUInt, info.BroadcastUInt) : (info.NetworkUInt + 1, info.BroadcastUInt - 1);
 
+    /// <summary>A block of a larger subnet: only the parent's network and broadcast are skipped, not the block's.</summary>
+    public static (uint first, uint last) HostRange(IpCidr.CidrInfo block, IpCidr.CidrInfo parent)
+    {
+        var (first, last) = HostRange(parent);
+        return (Math.Max(block.NetworkUInt, first), Math.Min(block.BroadcastUInt, last));
+    }
+
     public static bool TryResolvePorts(string profile, string? custom, out int[] ports, out string? error)
     {
         ports = Array.Empty<int>(); error = null;
@@ -146,17 +153,14 @@ public sealed class NetworkScanService
     // ---------- public API ----------
     /// <summary>Starts a scan; returns null if one is already running.</summary>
     public string? TryStart(int subnetId, string subnetName, IpCidr.CidrInfo info, string profile, int[] ports,
-        IEnumerable<(string ip, KnownDevice dev)> knownDevices)
+        (uint first, uint last)? range = null)
     {
-        var (first, last) = HostRange(info);
+        var (first, last) = range ?? HostRange(info);
         var job = new Job
         {
             SubnetId = subnetId, SubnetName = subnetName, Cidr = info.Cidr, Profile = profile, Ports = ports,
             First = first, Last = last, Total = (int)(last - first + 1)
         };
-        foreach (var (ip, dev) in knownDevices)
-            if (IpCidr.TryParseIPv4(ip, out var u, out _) && u >= first && u <= last) job.Known.TryAdd(u, dev);
-
         lock (_gate)
         {
             if (_jobs.Any(j => j.State == "running")) return null;
@@ -177,10 +181,18 @@ public sealed class NetworkScanService
         lock (_gate) return _jobs.AsEnumerable().Reverse().Select(Summary).ToList();
     }
 
-    public ScanJob? Get(string id)
+    /// <summary>
+    /// Hosts are matched against the devices passed in, read at request time, so a host added as a client
+    /// after the scan no longer shows as unknown.
+    /// </summary>
+    public ScanJob? Get(string id, IEnumerable<(string? ip, KnownDevice dev)> devices)
     {
         Job? j; lock (_gate) j = _jobs.FirstOrDefault(x => x.Id == id);
-        return j == null ? null : Full(j);
+        if (j == null) return null;
+        var known = new Dictionary<uint, KnownDevice>();
+        foreach (var (ip, dev) in devices)
+            if (SubnetOccupancy.TryIp(ip, out var u) && u >= j.First && u <= j.Last) known.TryAdd(u, dev);
+        return Full(j, known);
     }
 
     public bool Cancel(string id)
@@ -195,12 +207,12 @@ public sealed class NetworkScanService
     private static ScanSummary Summary(Job j) => new(j.Id, j.SubnetId, j.SubnetName, j.Cidr, j.Profile, j.State,
         j.StartedUtc, j.FinishedUtc, j.Total, Math.Min(j.Scanned, j.Total), j.Results.Count);
 
-    private static ScanJob Full(Job j)
+    private static ScanJob Full(Job j, Dictionary<uint, KnownDevice> known)
     {
         var hosts = new List<ScanHost>();
         foreach (var kv in j.Results.OrderBy(k => k.Key))
         {
-            j.Known.TryGetValue(kv.Key, out var dev);
+            known.TryGetValue(kv.Key, out var dev);
             var r = kv.Value;
             var ports = r.Open.Distinct().OrderBy(p => p).Select(p => new OpenPort(p, ServiceName(p))).ToList();
             var flag = dev == null ? "unknown" : dev.IsOnline ? "matches" : "offline-but-responding";
@@ -208,7 +220,7 @@ public sealed class NetworkScanService
                 dev != null, dev?.Id, dev?.Name, dev?.IsOnline, flag));
         }
         if (j.State == "done")
-            foreach (var kv in j.Known.OrderBy(k => k.Key))
+            foreach (var kv in known.OrderBy(k => k.Key))
                 if (!j.Results.ContainsKey(kv.Key))
                     hosts.Add(new ScanHost(IpCidr.UIntToIPv4(kv.Key), false, null, null, null, new(), true,
                         kv.Value.Id, kv.Value.Name, kv.Value.IsOnline, "silent-known"));

@@ -6,7 +6,7 @@ namespace Netipam.Api;
 
 public sealed class RacksApi : IApiModule
 {
-    private const int DefaultRackUnits = 42;
+    private const int DefaultRackUnits = DeviceRules.DefaultRackUnits;
     private const int MaxUPosition = 60;
     private const int MaxUSize = 10;
     private const int MaxRackUnits = 60;
@@ -37,9 +37,12 @@ public sealed class RacksApi : IApiModule
             var list = racks.Select(r =>
             {
                 var mine = devs.Where(d => d.RackId == r.Id).ToList();
-                var used = mine.Where(d => d.RackUPosition != null && d.RackUSize != null)
-                    .Sum(d => Math.Max(1, d.RackUSize!.Value));
                 var total = r.RackUnits ?? DefaultRackUnits;
+                // Distinct U positions: older data may overlap or stick out of the rack.
+                var used = mine.Where(d => d.RackUPosition != null && d.RackUSize != null)
+                    .SelectMany(d => Enumerable.Range(d.RackUPosition!.Value, Math.Clamp(d.RackUSize!.Value, 1, MaxRackUnits)))
+                    .Where(u => u >= 1 && u <= total)
+                    .Distinct().Count();
                 return new
                 {
                     r.Id, r.Name, r.Description, r.LocationId, r.location, r.RackUnits,
@@ -150,6 +153,16 @@ public sealed class RacksApi : IApiModule
             if (rack is null) return Results.NotFound(new { error = "Rack not found." });
             var err = await Validate(req, id, db, ct);
             if (err is not null) return Fail(err);
+            var newUnits = req.RackUnits ?? DefaultRackUnits;
+            if (newUnits < (rack.RackUnits ?? DefaultRackUnits))
+            {
+                var tops = await db.Devices.AsNoTracking()
+                    .Where(d => d.RackId == id && d.RackUPosition != null)
+                    .Select(d => d.RackUPosition!.Value + (d.RackUSize ?? 1) - 1)
+                    .ToListAsync(ct);
+                if (tops.Count > 0 && tops.Max() > newUnits)
+                    return Results.BadRequest(new { error = $"Devices are placed up to U{tops.Max()}; move them before shrinking the rack." });
+            }
             rack.Name = req.Name!.Trim();
             rack.Description = Clean(req.Description);
             rack.LocationId = req.LocationId;
@@ -183,6 +196,10 @@ public sealed class RacksApi : IApiModule
             // Same bounds as DevicesApi so a placement made here can be re-saved from the device editor.
             if (req.UPosition > MaxUPosition) return Results.BadRequest(new { error = $"U position must be 1-{MaxUPosition}." });
             if (req.USize > MaxUSize) return Results.BadRequest(new { error = $"Size must be 1-{MaxUSize}U." });
+
+            if ((device.RackId != id || device.RackUPosition != req.UPosition || device.RackUSize != req.USize)
+                && await DeviceRules.CheckPlacementAsync(db, id, req.UPosition, req.USize, deviceId, ct) is { } bad)
+                return Results.BadRequest(new { error = bad.Error, errors = new Dictionary<string, string> { [bad.Field] = bad.Error } });
 
             device.RackId = id;
             device.RackUPosition = req.UPosition;
