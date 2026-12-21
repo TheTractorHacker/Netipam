@@ -46,7 +46,7 @@ public sealed class UsersApi : IApiModule
 
             await users.AddToRoleAsync(user, Admin);
             return Results.Ok(new { ok = true });
-        }).AllowAnonymous();
+        }).AllowAnonymous().RequireRateLimiting("login");
 
         // ---- admin user management ----
         api.MapGet("/users", async (UserManager<ApplicationUser> users, RoleManager<IdentityRole> roleMgr, HttpContext http) =>
@@ -161,7 +161,7 @@ public sealed class UsersApi : IApiModule
             if (!res.Succeeded) return Bad(Errors(res));
             await signIn.RefreshSignInAsync(user);
             return Results.Ok(new { ok = true });
-        });
+        }).RequireRateLimiting("login");
     }
 
     private static async Task<bool> IsLastAdmin(UserManager<ApplicationUser> users, ApplicationUser user)

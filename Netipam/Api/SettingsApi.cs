@@ -371,7 +371,8 @@ public sealed class SettingsApi : IApiModule
                 return Results.BadRequest(new { error = $"Import failed: {ex.Message}" });
             }
         }).RequireAuthorization("AdminOnly").DisableAntiforgery()
-          .WithMetadata(new Microsoft.AspNetCore.Mvc.RequestSizeLimitAttribute(210L * 1024L * 1024L));
+          .WithMetadata(new Microsoft.AspNetCore.Mvc.RequestSizeLimitAttribute(210L * 1024L * 1024L))
+          .RequireRateLimiting("login");
 
         g.MapPost("/reset", async (ConfirmRequest r, DatabaseResetService reset, UserManager<ApplicationUser> users, HttpContext http, CancellationToken ct) =>
         {
@@ -382,7 +383,7 @@ public sealed class SettingsApi : IApiModule
 
             var deleted = await reset.ResetImportedDataAsync(ct);
             return Results.Ok(new { ok = true, deleted });
-        }).RequireAuthorization("AdminOnly");
+        }).RequireAuthorization("AdminOnly").RequireRateLimiting("login");
     }
 
     private static async Task<IResult?> VerifyPasswordAsync(UserManager<ApplicationUser> users, HttpContext http, string? password)

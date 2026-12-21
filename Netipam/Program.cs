@@ -107,9 +107,9 @@ builder.Services
     .AddEntityFrameworkStores<AppDbContext>()
     .AddDefaultTokenProviders();
 
-// Re-check the security stamp (and reload roles) once a minute, so a role change, password reset or
-// user deletion reaches an existing session within a minute without a database hit on every request.
-builder.Services.Configure<SecurityStampValidatorOptions>(o => o.ValidationInterval = TimeSpan.FromMinutes(1));
+// Re-check the security stamp (and reload roles) on every request, so a deleted, demoted or
+// password-reset account loses access immediately.
+builder.Services.Configure<SecurityStampValidatorOptions>(o => o.ValidationInterval = TimeSpan.Zero);
 
 builder.Services.ConfigureApplicationCookie(options =>
 {
@@ -166,6 +166,10 @@ builder.Services.AddHttpClient<UnifiApiClient>()
             // Never follow a redirect: the controller URL is configured, and following one could send
             // the UniFi credentials somewhere else.
             AllowAutoRedirect = false,
+            // Check the address actually connected to (a name can resolve differently between calls).
+            // A proxy would hide that address, so none is used.
+            UseProxy = false,
+            ConnectCallback = Netipam.Unifi.RemoteEndpointGuard.ConnectAsync,
             CookieContainer = new CookieContainer(),
             UseCookies = true,
             ConnectTimeout = TimeSpan.FromSeconds(5),
@@ -184,6 +188,10 @@ builder.Services.AddHttpClient<ProxmoxApiClient>()
         {
             // Never follow a redirect (it could carry the API token to another host).
             AllowAutoRedirect = false,
+            // Check the address actually connected to (a name can resolve differently between calls).
+            // A proxy would hide that address, so none is used.
+            UseProxy = false,
+            ConnectCallback = Netipam.Unifi.RemoteEndpointGuard.ConnectAsync,
             ConnectTimeout = TimeSpan.FromSeconds(5),
             SslOptions = new System.Net.Security.SslClientAuthenticationOptions
             {
@@ -192,30 +200,10 @@ builder.Services.AddHttpClient<ProxmoxApiClient>()
         };
     });
 
-// Paths (other than /api/auth/login, which has its own "login" policy) that check or set a password.
-var passwordPaths = new[] { "/api/auth/setup", "/api/account/password", "/api/settings/restore", "/api/settings/reset" };
-System.Threading.RateLimiting.FixedWindowRateLimiterOptions LoginWindow() => new()
-{
-    PermitLimit = 20,
-    Window = TimeSpan.FromMinutes(1),
-    QueueLimit = 0
-};
-
-// Per-IP throttle for anything that checks a password: "login" on /api/auth/login, and the same
-// window (as a global limiter, so the API modules need no change) for the paths above.
+// Per-IP throttle for anything that checks or sets a password. Endpoints opt in with
+// RequireRateLimiting("login"), so the limit follows routing rather than the spelling of the path.
 builder.Services.AddRateLimiter(o =>
 {
-    o.GlobalLimiter = System.Threading.RateLimiting.PartitionedRateLimiter.Create<HttpContext, string>(ctx =>
-    {
-        var path = ctx.Request.Path;
-        if (!HttpMethods.IsGet(ctx.Request.Method) && !HttpMethods.IsHead(ctx.Request.Method)
-            && passwordPaths.Any(p => path.Equals(p, StringComparison.OrdinalIgnoreCase)))
-        {
-            return System.Threading.RateLimiting.RateLimitPartition.GetFixedWindowLimiter(
-                "pw:" + (ctx.Connection.RemoteIpAddress?.ToString() ?? "unknown"), _ => LoginWindow());
-        }
-        return System.Threading.RateLimiting.RateLimitPartition.GetNoLimiter("none");
-    });
     o.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
     o.OnRejected = async (ctx, ct) =>
     {
@@ -224,7 +212,12 @@ builder.Services.AddRateLimiter(o =>
     };
     o.AddPolicy("login", ctx => System.Threading.RateLimiting.RateLimitPartition.GetFixedWindowLimiter(
         ctx.Connection.RemoteIpAddress?.ToString() ?? "unknown",
-        _ => LoginWindow()));
+        _ => new System.Threading.RateLimiting.FixedWindowRateLimiterOptions
+        {
+            PermitLimit = 20,
+            Window = TimeSpan.FromMinutes(1),
+            QueueLimit = 0
+        }));
 });
 
 builder.Services.AddResponseCompression(o => o.EnableForHttps = true);

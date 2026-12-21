@@ -74,8 +74,42 @@ public static class RemoteEndpointGuard
             return b[0] == 169 && b[1] == 254;
         }
         if (ip.AddressFamily == AddressFamily.InterNetworkV6)
-            return ip.IsIPv6LinkLocal;
+        {
+            if (ip.IsIPv6LinkLocal || ip.Equals(Ec2MetadataV6)) return true;
+            // NAT64 (64:ff9b::/96) and IPv4-compatible (::/96) addresses carry an IPv4 target.
+            var b = ip.GetAddressBytes();
+            var nat64 = b[0] == 0x00 && b[1] == 0x64 && b[2] == 0xff && b[3] == 0x9b && b[4..12].All(x => x == 0);
+            var compat = b[..12].All(x => x == 0);
+            return (nat64 || compat) && IsBlocked(new IPAddress(b[12..]));
+        }
         return false;
+    }
+
+    private static readonly IPAddress Ec2MetadataV6 = IPAddress.Parse("fd00:ec2::254");
+
+    /// <summary>
+    /// SocketsHttpHandler.ConnectCallback: resolves once, rejects blocked addresses and connects to exactly
+    /// the addresses that were checked. A name that does not resolve fails the request.
+    /// </summary>
+    public static async ValueTask<Stream> ConnectAsync(SocketsHttpConnectionContext context, CancellationToken ct)
+    {
+        var host = context.DnsEndPoint.Host.Trim('[', ']');
+        var addrs = IPAddress.TryParse(host, out var literal) ? [literal] : await Dns.GetHostAddressesAsync(host, ct);
+        if (addrs.Length == 0) throw new SocketException((int)SocketError.HostNotFound);
+        if (addrs.Any(IsBlocked))
+            throw new HttpRequestException($"Host '{host}' resolves to a link-local or metadata address, which is not allowed.");
+
+        var socket = new Socket(SocketType.Stream, ProtocolType.Tcp) { NoDelay = true };
+        try
+        {
+            await socket.ConnectAsync(addrs, context.DnsEndPoint.Port, ct);
+            return new NetworkStream(socket, ownsSocket: true);
+        }
+        catch
+        {
+            socket.Dispose();
+            throw;
+        }
     }
 
     /// <summary>Reads at most <paramref name="maxBytes"/> of the body; throws when the remote sends more.</summary>
