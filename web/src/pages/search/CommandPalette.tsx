@@ -2,7 +2,7 @@ import { useCallback, useEffect, useId, useMemo, useRef, useState, type Keyboard
 import { useQuery } from '@tanstack/react-query';
 import { searchApi } from './api';
 import { OPEN_SEARCH_EVENT } from '../../registry';
-import { useDebounced } from '../../components/kit';
+import { useDebounced, useHistoryLayer } from '../../components/kit';
 import { useGo } from './nav';
 
 interface Item { key: string; title: string; subtitle?: string | null; kind: string; to: string }
@@ -70,7 +70,7 @@ export default function CommandPalette() {
     const out = PAGES.filter((p) => p.title.toLowerCase().includes(q));
     if (data && dq === trimmed) {
       for (const d of data.devices)
-        out.push({ key: 'd:' + d.id, title: d.name, subtitle: d.ip, kind: d.isDevice ? 'Device' : 'Client', to: `/search?q=${encodeURIComponent(d.name)}` });
+        out.push({ key: 'd:' + d.id, title: d.name, subtitle: d.ip, kind: d.isDevice ? 'Device' : 'Client', to: `${d.isDevice ? '/devices' : '/clients'}?open=${d.id}` });
       for (const s of data.subnets)
         out.push({ key: 's:' + s.id, title: s.name, subtitle: s.cidr, kind: 'Subnet', to: `/subnets/${s.id}/ips` });
     }
@@ -84,9 +84,11 @@ export default function CommandPalette() {
     listRef.current?.querySelector('[aria-selected="true"]')?.scrollIntoView({ block: 'nearest' });
   }, [selected, items]);
 
+  // Back gesture closes the palette; choosing an item replaces its history entry so Back returns to the page underneath.
+  useHistoryLayer(open, () => { setOpen(false); });
   const choose = (it: Item) => {
     setOpen(false);
-    go(it.to);
+    go(it.to, true);
   };
 
   const onKey = (e: KeyboardEvent) => {
@@ -116,12 +118,13 @@ export default function CommandPalette() {
             aria-activedescendant={items.length ? `${uid}-opt-${selected}` : undefined}
             aria-label="Jump to a page, device, subnet or IP"
             placeholder="Jump to a page, device, subnet or IP…"
-            autoComplete="off" spellCheck={false}
+            autoComplete="off" spellCheck={false} autoCapitalize="none" autoCorrect="off" enterKeyHint="go"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             onKeyDown={onKey}
           />
-          <kbd>Esc</kbd>
+          <kbd className="cmdk-keys">Esc</kbd>
+          <button type="button" className="cmdk-close" onClick={close}>Cancel</button>
         </div>
         {error && <div className="cmdk-note bad-text">{(error as Error).message}</div>}
         <ul id={listId} ref={listRef} role="listbox" className="cmdk-list">
@@ -132,8 +135,10 @@ export default function CommandPalette() {
               onMouseMove={() => i !== selected && setSelected(i)}
               onClick={() => choose(it)}
             >
-              <span className="cmdk-title">{it.title}</span>
-              {it.subtitle && <span className="cmdk-sub mono">{it.subtitle}</span>}
+              <span className="cmdk-text">
+                <span className="cmdk-title">{it.title}</span>
+                {it.subtitle && <span className="cmdk-sub mono">{it.subtitle}</span>}
+              </span>
               <span className="cmdk-kind">{it.kind}</span>
             </li>
           ))}

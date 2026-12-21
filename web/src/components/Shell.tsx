@@ -1,9 +1,10 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Link, NavLink, useLocation, useNavigate } from 'react-router-dom';
 import { useQueryClient } from '@tanstack/react-query';
 import { authApi, type Me } from '../auth';
 import { allNav, allOverlays, OPEN_SEARCH_EVENT, type NavEntry } from '../registry';
 import { inApp } from '../pages/search/nav';
+import { useHistoryLayer, useScrollLock } from './kit';
 
 const GROUPS: NavEntry['group'][] = ['Overview', 'Inventory', 'Operations', 'System'];
 
@@ -22,6 +23,13 @@ const CLASSIC: { label: string; href: string; group: NavEntry['group'] }[] = [
 ];
 
 const norm = (p: string) => p.replace(/\/+$/, '').toLowerCase();
+const openSearch = () => window.dispatchEvent(new Event(OPEN_SEARCH_EVENT));
+const ico = (d: React.ReactNode) => (
+  <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">{d}</svg>
+);
+const MenuIcon = () => ico(<path d="M4 6h16M4 12h16M4 18h16" />);
+const SearchIcon = () => ico(<><circle cx="11" cy="11" r="7" /><path d="M20 20l-3.5-3.5" /></>);
+const CloseIcon = () => ico(<path d="M6 6l12 12M18 6L6 18" />);
 
 export default function Shell({ me, children }: { me: Me; children: React.ReactNode }) {
   const qc = useQueryClient();
@@ -44,27 +52,43 @@ export default function Shell({ me, children }: { me: Me; children: React.ReactN
     document.addEventListener('click', onClick);
     return () => document.removeEventListener('click', onClick);
   }, [navigate]);
-  useEffect(() => setNavOpen(false), [loc.pathname]); // close the mobile menu after navigating
+  useEffect(() => setNavOpen(false), [loc.pathname, loc.search]); // close the mobile menu after navigating
+  const menuBtn = useRef<HTMLButtonElement>(null);
+  const closeBtn = useRef<HTMLButtonElement>(null);
+  const closeNav = () => setNavOpen(false);
+  useHistoryLayer(navOpen, closeNav);
+  useScrollLock(navOpen);
+  useEffect(() => {
+    if (!navOpen) return;
+    closeBtn.current?.focus({ preventScroll: true });
+    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') { e.preventDefault(); setNavOpen(false); } };
+    document.addEventListener('keydown', onKey);
+    const btn = menuBtn.current;
+    return () => {
+      document.removeEventListener('keydown', onKey);
+      if (btn && btn.offsetParent !== null) btn.focus({ preventScroll: true });
+    };
+  }, [navOpen]);
   const replaced = new Set(allNav.map((n) => n.replaces).filter(Boolean).map((p) => norm(p!)));
   const isAdmin = me.roles.includes('Admin');
   const canEdit = isAdmin || me.roles.includes('Editor');
   const visible = (n: NavEntry) => !n.roles || (n.roles.includes('Admin') && isAdmin) || (n.roles.includes('Editor') && canEdit);
 
   const logout = async () => {
-    await authApi.logout();
+    // An expired session answers 401; the user still ends up signed out, so always leave.
+    try { await authApi.logout(); } catch { /* already signed out */ }
     qc.clear();
     window.location.assign('/app/');
   };
 
   return (
     <div className="shell">
-      <aside className={'sidebar' + (navOpen ? ' open' : '')}>
+      {navOpen && <div className="nav-scrim" onClick={closeNav} aria-hidden="true" />}
+      <aside id="sidebar" className={'sidebar' + (navOpen ? ' open' : '')} aria-label="Main navigation">
         <div className="brand">
           <span className="brand-mark" aria-hidden>N</span>
           <span>Netipam</span>
-          <button className="menu-btn btn ghost sm" aria-expanded={navOpen} aria-controls="main-nav" onClick={() => setNavOpen((o) => !o)}>
-            {navOpen ? 'Close' : 'Menu'}
-          </button>
+          <button ref={closeBtn} type="button" className="icon-btn nav-close" aria-label="Close menu" onClick={closeNav}><CloseIcon /></button>
         </div>
         <nav id="main-nav">
           {GROUPS.map((g) => {
@@ -75,7 +99,7 @@ export default function Shell({ me, children }: { me: Me; children: React.ReactN
               <div key={g} className="nav-group">
                 <div className="nav-heading">{g}</div>
                 {react.map((n) => (
-                  <NavLink key={n.to} to={n.to} end={n.to === '/' || allNav.some((o) => o !== n && o.to.startsWith(n.to + '/'))} className={({ isActive }) => 'nav-item' + (isActive ? ' active' : '')}>
+                  <NavLink key={n.to} to={n.to} replace={navOpen} onClick={closeNav} end={n.to === '/' || allNav.some((o) => o !== n && o.to.startsWith(n.to + '/'))} className={({ isActive }) => 'nav-item' + (isActive ? ' active' : '')}>
                     {n.label}
                   </NavLink>
                 ))}
@@ -94,14 +118,19 @@ export default function Shell({ me, children }: { me: Me; children: React.ReactN
             <span>{me.roles.join(', ') || 'User'}</span>
           </div>
           <div className="foot-actions">
-            <Link className="btn ghost sm" to="/account/password">Change password</Link>
+            <Link className="btn ghost sm" to="/account/password" replace={navOpen}>Change password</Link>
             <button className="btn ghost sm" onClick={logout}>Log out</button>
           </div>
         </div>
       </aside>
       <div className="content">
+        <header className="appbar">
+          <button ref={menuBtn} type="button" className="icon-btn" aria-label="Open menu" aria-expanded={navOpen} aria-controls="sidebar" onClick={() => setNavOpen(true)}><MenuIcon /></button>
+          <Link to="/" className="appbar-brand"><span className="brand-mark" aria-hidden>N</span><span>Netipam</span></Link>
+          <button type="button" className="icon-btn" aria-label="Search" onClick={openSearch}><SearchIcon /></button>
+        </header>
         <div className="topbar">
-          <button className="searchbtn" onClick={() => window.dispatchEvent(new Event(OPEN_SEARCH_EVENT))}>
+          <button className="searchbtn" onClick={openSearch}>
             <span>Search devices, IPs, subnets…</span><kbd>Ctrl K</kbd>
           </button>
         </div>

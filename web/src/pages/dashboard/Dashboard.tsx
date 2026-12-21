@@ -5,7 +5,7 @@ import {
   type OfflineAlert,
 } from './api';
 import { PageHeader } from '../../components/ui';
-import { Badge, ErrorNote, Field, Modal, Select, Spinner, TextInput, timeAgo, useToast } from '../../components/kit';
+import { Badge, ErrorNote, Field, Modal, Select, Spinner, TextInput, inputHints, timeAgo, useToast } from '../../components/kit';
 import { useCan } from '../../auth';
 import AddressSpace from './AddressSpace';
 import './dashboard.css';
@@ -166,7 +166,7 @@ function OfflinePanel({ d, canEdit, onDone }: { d: DashboardData; canEdit: boole
         <table className="table">
           <thead>
             <tr>
-              <th className="w1"><span className="sr-only" style={{ position: 'absolute', left: -9999 }}>Status</span></th>
+              <th className="w1"><span className="sr-only">Status</span></th>
               <th>Client</th><th>IP</th><th>Conn</th><th className="dash-hide-sm">Upstream</th><th className="dash-hide-sm">Host</th>
               <th className="dash-hide-sm">Location</th><th className="dash-hide-sm">Rack</th><th>Went offline</th><th>Recovered</th>
               {canEdit && <th />}
@@ -330,7 +330,7 @@ function AddModal({ alert, d, onClose, onSubmit, busy }: {
       </>}>
       <div className="form-grid">
         <Field label="Name" error={err}><TextInput value={name} onChange={(e) => setName(e.target.value)} /></Field>
-        <Field label="Hostname"><TextInput value={hostname} onChange={(e) => setHostname(e.target.value)} /></Field>
+        <Field label="Hostname"><TextInput value={hostname} onChange={(e) => setHostname(e.target.value)} {...inputHints.hostname} /></Field>
         <Field label="MAC address"><TextInput value={alert.mac} disabled readOnly /></Field>
         <Field label="IP address"><TextInput value={alert.ip ?? ''} disabled readOnly /></Field>
         <Field label="Type">

@@ -1,12 +1,12 @@
-import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react';
-import { Link, useSearchParams } from 'react-router-dom';
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { Link, useLocation, useNavigate, useSearchParams } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useCan } from '../../auth';
 import { PageHeader, Empty } from '../../components/ui';
-import { Badge, ConfirmDialog, ErrorNote, Spinner, useDebounced, useToast } from '../../components/kit';
+import { Badge, ConfirmDialog, ErrorNote, Spinner, useDebounced, useToast, whenHistoryIdle } from '../../components/kit';
 import { devicesApi, type ColumnPage, type DeviceRow, type Kind, type Options } from './api';
 import { ConnIcon, Dash, Icon, StatusDot, ipSortKey } from './util';
-import DeviceForm from './DeviceForm';
+import DeviceForm, { type Prefill } from './DeviceForm';
 import DeviceDrawer from './DeviceDrawer';
 import ColumnPicker from './ColumnPicker';
 import './devices.css';
@@ -17,18 +17,22 @@ interface Filters {
   hideIgnored: boolean; hideDhcp: boolean;
   type: string; location: string; subnet: string;
   view: 'cards' | 'table';
+  /** Set once the viewer picks a view; until then phones get cards and wider screens a table. */
+  viewChosen?: boolean;
   sort: string; dir: 'asc' | 'desc';
 }
 const DEFAULTS: Filters = {
   status: 'all', hideIgnored: true, hideDhcp: false, type: '', location: '', subnet: '',
   view: 'table', sort: 'Name', dir: 'asc',
 };
+const isPhone = () => typeof window !== 'undefined' && window.matchMedia('(max-width: 640px)').matches;
 function loadFilters(kind: Kind): Filters {
+  let f = DEFAULTS;
   try {
     const raw = localStorage.getItem(`netipam.devices.filters.${kind}`);
-    if (raw) return { ...DEFAULTS, ...JSON.parse(raw) };
+    if (raw) f = { ...DEFAULTS, ...JSON.parse(raw) };
   } catch { /* storage unavailable */ }
-  return DEFAULTS;
+  return f.viewChosen ? f : { ...f, view: isPhone() ? 'cards' : 'table' };
 }
 function saveFilters(kind: Kind, f: Filters) {
   try { localStorage.setItem(`netipam.devices.filters.${kind}`, JSON.stringify(f)); } catch { /* ignore */ }
@@ -98,7 +102,10 @@ export default function Devices({ kind, title }: { kind: Kind; title: string }) 
   const [q, setQ] = useState('');
   const dq = useDebounced(q, 200).trim().toLowerCase();
   const [limit, setLimit] = useState(0);
-  const [form, setForm] = useState<{ device?: DeviceRow; kind: Kind; ip?: string } | null>(null);
+  const [form, setForm] = useState<{ device?: DeviceRow; kind: Kind; prefill?: Prefill; back?: boolean } | null>(null);
+  const [filtersOpen, setFiltersOpen] = useState(false);
+  const location = useLocation();
+  const navigate = useNavigate();
   const [del, setDel] = useState<DeviceRow | null>(null);
   const [picker, setPicker] = useState(false);
 
@@ -138,6 +145,7 @@ export default function Devices({ kind, title }: { kind: Kind; title: string }) 
     onError: (e: Error) => toast(e.message, 'bad'),
   });
 
+  const activeFilters = [filters.type, filters.location, filters.subnet].filter(Boolean).length + (filters.hideDhcp ? 1 : 0) + (filters.hideIgnored ? 0 : 1);
   const patch = (p: Partial<Filters>) => { setFilters((f) => { const n = { ...f, ...p }; saveFilters(kind, n); return n; }); setLimit(0); };
 
   // Drawer is addressed by ?open=<id> so the list keeps its state.
@@ -146,14 +154,20 @@ export default function Devices({ kind, title }: { kind: Kind; title: string }) 
 
   const openRow = (id: number) => setParams((p) => { p.set('open', String(id)); return p; });
 
-  // Deep link: ?add=device|client&ip=1.2.3.4 opens the add dialog (used by discovery).
+  // Deep link: ?add=device|client&ip=1.2.3.4&hostname=..&mac=.. opens the add dialog (scan, IP map, discovery).
+  // When the link carried state.returnTo, closing the dialog goes back to that page.
   useEffect(() => {
     const add = params.get('add');
     if (add && can.edit) {
-      setForm({ kind: add === 'client' ? 'client' : add === 'device' ? 'device' : kind, ip: params.get('ip') ?? undefined });
-      setParams((p) => { p.delete('add'); p.delete('ip'); return p; }, { replace: true });
+      const g = (k: string) => params.get(k) || undefined;
+      setForm({
+        kind: add === 'client' ? 'client' : add === 'device' ? 'device' : kind,
+        prefill: { ip: g('ip'), hostname: g('hostname'), mac: g('mac') },
+        back: !!(location.state as { returnTo?: string } | null)?.returnTo,
+      });
+      setParams((p) => { ['add', 'ip', 'hostname', 'mac'].forEach((k) => p.delete(k)); return p; }, { replace: true });
     }
-  }, [params, can.edit, setParams]);
+  }, [params, can.edit, setParams]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Deep link: ?q= pre-fills the search box.
   useEffect(() => {
@@ -164,7 +178,16 @@ export default function Devices({ kind, title }: { kind: Kind; title: string }) 
     }
   }, [params, setParams]);
 
-  const closeForm = useCallback(() => setForm(null), []);
+  // Opened from another page (scan, IP map): once the dialog has unmounted and its own history entry is gone, go back there.
+  const returnAfterClose = useRef(false);
+  const closeForm = useCallback(() => {
+    setForm((cur) => { if (cur?.back) returnAfterClose.current = true; return null; });
+  }, []);
+  useEffect(() => {
+    if (form || !returnAfterClose.current) return;
+    returnAfterClose.current = false;
+    whenHistoryIdle(() => navigate(-1));
+  }, [form, navigate]);
   const closeDel = useCallback(() => setDel(null), []);
   const closePicker = useCallback(() => setPicker(false), []);
 
@@ -235,22 +258,27 @@ export default function Devices({ kind, title }: { kind: Kind; title: string }) 
       />
 
       <div className="toolbar dev-toolbar">
-        <input className="search" type="search" placeholder="Search name, IP, MAC, hostname, subnet, rack…" aria-label={`Search ${title.toLowerCase()}`} value={q} onChange={(e) => { setQ(e.target.value); setLimit(0); }} />
+        <input className="search" type="search" placeholder="Search name, IP, MAC, hostname, subnet, rack…" aria-label={`Search ${title.toLowerCase()}`}
+          autoCapitalize="none" autoCorrect="off" spellCheck={false} enterKeyHint="search"
+          value={q} onChange={(e) => { setQ(e.target.value); setLimit(0); }} />
         <div className="seg" role="group" aria-label="Status filter">
           {(['all', 'online', 'offline'] as const).map((s) => (
             <button key={s} className={filters.status === s ? 'on' : ''} aria-pressed={filters.status === s} onClick={() => patch({ status: s })}>{s}</button>
           ))}
         </div>
         <div className="seg" role="group" aria-label="View">
-          <button className={filters.view === 'cards' ? 'on' : ''} aria-pressed={filters.view === 'cards'} title="Cards" aria-label="Card view" onClick={() => patch({ view: 'cards' })}>{Icon.grid()}</button>
-          <button className={filters.view === 'table' ? 'on' : ''} aria-pressed={filters.view === 'table'} title="Table" aria-label="Table view" onClick={() => patch({ view: 'table' })}>{Icon.table()}</button>
+          <button className={filters.view === 'cards' ? 'on' : ''} aria-pressed={filters.view === 'cards'} title="Cards" aria-label="Card view" onClick={() => patch({ view: 'cards', viewChosen: true })}>{Icon.grid()}</button>
+          <button className={filters.view === 'table' ? 'on' : ''} aria-pressed={filters.view === 'table'} title="Table" aria-label="Table view" onClick={() => patch({ view: 'table', viewChosen: true })}>{Icon.table()}</button>
         </div>
+        <button type="button" className={'btn ghost dev-filters-btn' + (filtersOpen ? ' on' : '')} aria-expanded={filtersOpen} aria-controls="dev-filters" onClick={() => setFiltersOpen((o) => !o)}>
+          {Icon.filter()} Filters{activeFilters > 0 && <span className="tab-count">{activeFilters}</span>}
+        </button>
         {filters.view === 'table' && (
           <button className="btn ghost" onClick={() => setPicker(true)} title="Choose columns">{Icon.columns()} Columns</button>
         )}
       </div>
 
-      <div className="dev-filters">
+      <div id="dev-filters" className={'dev-filters' + (filtersOpen ? ' open' : '')}>
         <label className="dev-filter">
           <span>Type</span>
           <select className="select" value={filters.type} onChange={(e) => patch({ type: e.target.value })}>
@@ -387,9 +415,9 @@ export default function Devices({ kind, title }: { kind: Kind; title: string }) 
 
       {form && (
         <DeviceForm
-          device={form.device} kind={form.kind} initialIp={form.ip}
+          device={form.device} kind={form.kind} prefill={form.prefill}
           onClose={closeForm}
-          onSaved={() => setForm(null)}
+          onSaved={closeForm}
         />
       )}
 
@@ -421,7 +449,7 @@ function RowActions({ d, canEdit, onEdit, onDelete }: { d: DeviceRow; canEdit: b
       {d.accessHref && <a className="btn ghost sm dev-ic" href={d.accessHref} target="_blank" rel="noopener noreferrer" title={`Open ${d.accessLink}`} aria-label={`Open ${d.name} in a new tab`}>{Icon.external()}</a>}
       {canEdit && <button className="btn ghost sm dev-ic" title="Edit" aria-label={`Edit ${d.name}`} onClick={() => onEdit(d)}>{Icon.edit()}</button>}
       <Link className="btn ghost sm dev-ic" to={`/devices/${d.id}/history`} title="History" aria-label={`History for ${d.name}`}>{Icon.history()}</Link>
-      {canEdit && <button className="btn ghost sm dev-ic dev-ic-bad" title="Delete" aria-label={`Delete ${d.name}`} onClick={() => onDelete(d)}>{Icon.trash()}</button>}
+      {canEdit && <button className="btn ghost sm dev-ic dev-ic-bad act-del" title="Delete" aria-label={`Delete ${d.name}`} onClick={() => onDelete(d)}>{Icon.trash()}</button>}
     </div>
   );
 }

@@ -6,6 +6,8 @@ export interface GeneralSettings {
 }
 export interface UnifiStatus { lastRunUtc: string | null; lastChangedCount: number; lastError: string | null }
 export interface UnifiSettings {
+  /** False for Editors: connection fields come back null and only status / "Run now" are usable. */
+  canManage: boolean; configured: boolean;
   baseUrl: string | null; siteName: string | null; authMode: 'Session' | 'ApiKey'; username: string | null;
   hasPassword: boolean; hasApiKey: boolean;
   updaterEnabled: boolean; updaterIntervalSeconds: number; knownClientCutoffDays: number;
@@ -16,11 +18,12 @@ export interface UnifiSettings {
 export interface SettingsBundle {
   general: GeneralSettings; dateFormats: string[]; themes: { name: string; displayName: string }[]; unifi: UnifiSettings;
 }
-export interface UnifiSave extends Omit<UnifiSettings, 'hasPassword' | 'hasApiKey' | 'status'> {
+export interface UnifiSave extends Omit<UnifiSettings, 'canManage' | 'configured' | 'hasPassword' | 'hasApiKey' | 'status'> {
   password?: string; apiKey?: string; clearPassword?: boolean; clearApiKey?: boolean;
 }
 export interface ProxmoxProfile {
-  id: number; name: string; enabled: boolean; baseUrl: string; apiTokenId: string; hasToken: boolean;
+  /** baseUrl / apiTokenId are null for non-admins. */
+  id: number; name: string; enabled: boolean; baseUrl: string | null; apiTokenId: string | null; hasToken: boolean;
   intervalSeconds: number; updateExistingHostAssignments: boolean; updateGuestClientType: boolean;
 }
 export interface ProxmoxSave {
@@ -41,7 +44,7 @@ export const settingsApi = {
   proxmox: () => http.get<ProxmoxProfile[]>('/settings/proxmox'),
   createProxmox: (p: ProxmoxSave) => http.post<ProxmoxSaveResult>('/settings/proxmox', p),
   updateProxmox: (id: number, p: ProxmoxSave) => http.put<ProxmoxSaveResult>(`/settings/proxmox/${id}`, p),
-  deleteProxmox: (id: number) => http.del<{ ok: boolean }>(`/settings/proxmox/${id}`),
+  deleteProxmox: (id: number) => http.del<{ ok: boolean; clearedHosts: number }>(`/settings/proxmox/${id}`),
   testProxmox: (b: { id?: number; baseUrl: string; apiTokenId: string; apiTokenSecret?: string }) =>
     http.post<TestResult>('/settings/proxmox/test', b),
   runProxmox: () => http.post<{ ok: boolean }>('/settings/proxmox/run'),

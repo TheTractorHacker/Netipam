@@ -3,7 +3,7 @@ import { Link } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { taxonomyApi, type LocationRow } from './api';
 import { PageHeader, Empty } from '../../components/ui';
-import { ConfirmDialog, ErrorNote, Field, Modal, Spinner, TextInput, Textarea, useToast } from '../../components/kit';
+import { ConfirmDialog, ErrorNote, Field, Modal, Spinner, TextInput, Textarea, apiFieldErrors, focusFirstInvalid, useToast } from '../../components/kit';
 import { useCan } from '../../auth';
 import './taxonomy.css';
 
@@ -13,6 +13,8 @@ function LocationDialog({ loc, onClose }: { loc: LocationRow | null; onClose: ()
   const [name, setName] = useState(loc?.name ?? '');
   const [description, setDescription] = useState(loc?.description ?? '');
   const [touched, setTouched] = useState(false);
+  const [server, setServer] = useState<{ field: 'name' | 'description' | 'form'; message: string } | null>(null);
+  const dirty = name !== (loc?.name ?? '') || description !== (loc?.description ?? '');
 
   const save = useMutation({
     mutationFn: () => {
@@ -25,23 +27,31 @@ function LocationDialog({ loc, onClose }: { loc: LocationRow | null; onClose: ()
       toast(loc ? 'Location saved.' : 'Location added.');
       onClose();
     },
-    onError: (e: Error) => toast(e.message, 'bad'),
+    onError: (e: Error) => {
+      const keyed = apiFieldErrors(e);
+      const m = e.message.toLowerCase();
+      const field = keyed?.description || m.startsWith('description') ? 'description'
+        : keyed?.name || m.startsWith('name') || m.includes('location named') ? 'name' : 'form';
+      setServer({ field, message: keyed?.[field] ?? e.message });
+      if (field === 'form') toast(e.message, 'bad'); else focusFirstInvalid(document.getElementById('loc-form'));
+    },
   });
 
-  const nameError = touched && !name.trim() ? 'Name is required.' : null;
+  const nameError = (touched && !name.trim() ? 'Name is required.' : null) ?? (server?.field === 'name' ? server.message : null);
   const submit = (e: FormEvent) => {
     e.preventDefault();
     setTouched(true);
-    if (name.trim()) save.mutate();
+    if (name.trim()) save.mutate(); else focusFirstInvalid(document.getElementById('loc-form'));
   };
 
   return (
     <Modal
       title={loc ? 'Edit location' : 'Add location'}
       onClose={onClose}
+      dirty={dirty && !save.isSuccess}
       footer={
         <>
-          <button className="btn" onClick={onClose} disabled={save.isPending}>Cancel</button>
+          <button type="button" className="btn" onClick={onClose} disabled={save.isPending}>Cancel</button>
           <button className="btn primary" form="loc-form" type="submit" disabled={save.isPending}>
             {save.isPending ? 'Saving…' : loc ? 'Save' : 'Add'}
           </button>
@@ -49,11 +59,12 @@ function LocationDialog({ loc, onClose }: { loc: LocationRow | null; onClose: ()
       }
     >
       <form id="loc-form" className="tax-form" onSubmit={submit} noValidate>
+        {server?.field === 'form' && <div className="error" role="alert">{server.message}</div>}
         <Field label="Name" error={nameError}>
-          <TextInput value={name} onChange={(e) => setName(e.target.value)} onBlur={() => setTouched(true)} disabled={save.isPending} aria-invalid={!!nameError} required />
+          <TextInput value={name} onChange={(e) => { setName(e.target.value); setServer(null); }} onBlur={() => setTouched(true)} disabled={save.isPending} aria-invalid={!!nameError} required maxLength={200} />
         </Field>
-        <Field label="Description">
-          <Textarea rows={2} value={description} onChange={(e) => setDescription(e.target.value)} disabled={save.isPending} />
+        <Field label="Description" error={server?.field === 'description' ? server.message : null}>
+          <Textarea rows={2} value={description} onChange={(e) => { setDescription(e.target.value); setServer(null); }} disabled={save.isPending} />
         </Field>
       </form>
     </Modal>
@@ -95,7 +106,7 @@ export default function Locations() {
       )}
       {data && data.length > 0 && (
         <div className="card flush">
-          <table className="table">
+          <table className="table stack">
             <thead>
               <tr>
                 <th>Name</th>
@@ -107,18 +118,18 @@ export default function Locations() {
             <tbody>
               {data.map((l) => (
                 <tr key={l.id}>
-                  <td className="strong">{l.name}</td>
-                  <td className="tax-desc tax-hide-sm">{l.description}</td>
-                  <td className="num">
+                  <td className="strong st-title">{l.name}</td>
+                  <td className={'tax-desc tax-hide-sm' + (l.description ? '' : ' st-empty')} data-label="Description">{l.description}</td>
+                  <td className="num" data-label="Assigned">
                     {l.assigned > 0
                       ? <Link className="tax-count" to={`/locations/${l.id}/devices`} aria-label={`${l.assigned} devices at ${l.name}`}>{l.assigned}</Link>
                       : <span className="muted">0</span>}
                   </td>
                   {edit && (
-                    <td>
+                    <td className="st-actions">
                       <div className="row-actions">
                         <button className="btn sm" onClick={() => setEditing(l)} aria-label={`Edit ${l.name}`}>Edit</button>
-                        <button className="btn sm" onClick={() => askDelete(l)} aria-label={`Delete ${l.name}`}>Delete</button>
+                        <button className="btn sm act-del" onClick={() => askDelete(l)} aria-label={`Delete ${l.name}`}>Delete</button>
                       </div>
                     </td>
                   )}

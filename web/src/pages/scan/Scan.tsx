@@ -1,12 +1,12 @@
 import { memo, useEffect, useMemo, useRef, useState } from 'react';
-import { Link, useSearchParams } from 'react-router-dom';
+import { Link, useLocation, useSearchParams } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { scanApi, type ScanFlag, type ScanHost, type ScanProfile } from './api';
 import { subnetsApi } from '../subnets/api';
 import { useCan } from '../../auth';
 import { ApiError } from '../../http';
 import { PageHeader } from '../../components/ui';
-import { Badge, ErrorNote, Field, Select, Spinner, Tabs, TextInput, timeAgo, useToast } from '../../components/kit';
+import { Badge, ErrorNote, Field, Select, Spinner, Tabs, TextInput, inputHints, timeAgo, useToast } from '../../components/kit';
 
 type Filter = 'all' | ScanFlag;
 const flagLabel: Record<ScanFlag, { text: string; tone: 'ok' | 'warn' | 'bad' | 'info' | 'neutral' }> = {
@@ -20,6 +20,19 @@ const PORTS_RE = /^\s*\d{1,5}(-\d{1,5})?(\s*,\s*\d{1,5}(-\d{1,5})?)*\s*$/;
 const validPorts = (v: string) => PORTS_RE.test(v) && v.split(/[,-]/).every((n) => Number(n) >= 1 && Number(n) <= 65535);
 const ipNum = (ip: string) => ip.split('.').reduce((a, o) => a * 256 + (Number(o) || 0), 0);
 
+// Where the viewer was (selected scan, tab, filter, scroll), so "Add as client" can bring them back to it.
+const VIEW_KEY = 'netipam.scan.view';
+interface SavedView { jobId: string | null; filter: Filter; q: string; scrollY: number }
+function readSavedView(): SavedView | null {
+  try {
+    const raw = sessionStorage.getItem(VIEW_KEY);
+    return raw ? JSON.parse(raw) as SavedView : null;
+  } catch { return null; }
+}
+function saveView(v: SavedView) {
+  try { sessionStorage.setItem(VIEW_KEY, JSON.stringify(v)); } catch { /* storage unavailable */ }
+}
+
 export default function Scan() {
   const can = useCan();
   const toast = useToast();
@@ -29,9 +42,12 @@ export default function Scan() {
   const [block, setBlock] = useState(() => sp.get('block') ?? '');
   const [profile, setProfile] = useState<ScanProfile>('quick');
   const [ports, setPorts] = useState('');
-  const [jobId, setJobId] = useState<string | null>(null);
-  const [filter, setFilter] = useState<Filter>('all');
-  const [q, setQ] = useState('');
+  const [saved] = useState(readSavedView);
+  useEffect(() => { try { sessionStorage.removeItem(VIEW_KEY); } catch { /* ignore */ } }, []);
+  const [jobId, setJobId] = useState<string | null>(saved?.jobId ?? null);
+  const [filter, setFilter] = useState<Filter>(saved?.filter ?? 'all');
+  const [q, setQ] = useState(saved?.q ?? '');
+  const restoreY = useRef(saved?.scrollY ?? null);
 
   const [cancelledId, setCancelledId] = useState<string | null>(null);
   const [portsTouched, setPortsTouched] = useState(false);
@@ -104,6 +120,15 @@ export default function Scan() {
       .sort((a, b) => ipNum(a.ip) - ipNum(b.ip));
   }, [hosts, filter, q]);
   const visible = useMemo(() => shown.slice(0, MAX_ROWS), [shown]);
+  useEffect(() => {
+    if (restoreY.current === null || !job.data) return;
+    const y = restoreY.current;
+    restoreY.current = null;
+    requestAnimationFrame(() => window.scrollTo(0, y));
+  }, [job.data]);
+  const location = useLocation();
+  const remember = () => saveView({ jobId, filter, q, scrollY: window.scrollY });
+  const returnTo = location.pathname + location.search;
   const portsErr = profile === 'custom' && portsTouched && ports.trim() && !validPorts(ports) ? 'Use port numbers 1-65535, comma separated, ranges like 8000-8100' : portsServerErr;
   const responded = hosts.filter((h) => h.alive).length;
   const pct = j && j.total > 0 ? Math.min(100, Math.round((j.scanned / j.total) * 100)) : 0;
@@ -138,7 +163,7 @@ export default function Scan() {
                 <option value="">{blocksQ.isLoading ? 'Loading…' : 'Choose a /24…'}</option>
                 {blockList.map((b) => <option key={b.cidr} value={b.cidr}>{b.cidr} ({b.used} used)</option>)}
               </Select>
-              <TextInput className="mono" placeholder="or 10.1.5.0/25" aria-label="Custom block CIDR" value={block}
+              <TextInput className="mono" placeholder="or 10.1.5.0/25" aria-label="Custom block CIDR" value={block} {...inputHints.cidr}
                 onChange={(e) => setBlock(e.target.value)} disabled={!can.admin || anyRunning} />
             </div>
           </Field>
@@ -153,7 +178,7 @@ export default function Scan() {
         </Field>
         {profile === 'custom' ? (
           <Field label="Ports" hint="e.g. 22,80,443,8000-8100" error={portsErr}>
-            <TextInput className="mono" value={ports} onChange={(e) => { setPorts(e.target.value); setPortsTouched(true); setPortsServerErr(null); }} disabled={!can.admin || anyRunning} />
+            <TextInput className="mono" value={ports} autoCorrect="off" spellCheck={false} autoComplete="off" onChange={(e) => { setPorts(e.target.value); setPortsTouched(true); setPortsServerErr(null); }} disabled={!can.admin || anyRunning} />
           </Field>
         ) : <div />}
         <div className="scan-actions">
@@ -201,15 +226,16 @@ export default function Scan() {
                   { id: 'silent-known', label: 'Silent known', count: counts['silent-known'] },
                   { id: 'matches', label: 'Matches', count: counts.matches },
                 ]} />
-                <input className="search" placeholder="Filter IP or host name" value={q} onChange={(e) => setQ(e.target.value)} aria-label="Filter results" />
+                <input className="search" type="search" placeholder="Filter IP or host name" value={q} onChange={(e) => setQ(e.target.value)} aria-label="Filter results"
+                  autoCapitalize="none" autoCorrect="off" spellCheck={false} enterKeyHint="search" />
               </div>
               <div className="card flush scan-table-wrap">
-                <table className="table">
+                <table className="table stack scan-table">
                   <thead>
                     <tr><th>IP</th><th>Host name</th><th className="scan-hide-sm">MAC</th><th className="scan-hide-sm">RTT</th><th>Open ports</th><th>Status</th><th><span className="scan-sr">Actions</span></th></tr>
                   </thead>
                   <tbody>
-                    {visible.map((h) => <HostRow key={h.ip} h={h} canEdit={can.edit} />)}
+                    {visible.map((h) => <HostRow key={h.ip} h={h} canEdit={can.edit} returnTo={returnTo} onLeave={remember} />)}
                     {shown.length === 0 && <tr><td colSpan={7} className="muted">No matching hosts.</td></tr>}
                     {shown.length > MAX_ROWS && <tr><td colSpan={7} className="muted">Showing {MAX_ROWS} of {shown.length}. Refine the filter to see the rest.</td></tr>}
                   </tbody>
@@ -241,18 +267,27 @@ export default function Scan() {
   );
 }
 
-const HostRow = memo(function HostRow({ h, canEdit }: { h: ScanHost; canEdit: boolean }) {
+const HostRow = memo(function HostRow({ h, canEdit, returnTo, onLeave }: { h: ScanHost; canEdit: boolean; returnTo: string; onLeave: () => void }) {
   const f = flagLabel[h.flag] ?? flagLabel.unknown;
-  const add = h.flag === 'unknown' && canEdit ? <Link className="btn sm" to={`/clients?add=client&ip=${encodeURIComponent(h.ip)}`}>Add as client</Link> : null;
+  const qs = new URLSearchParams({ add: 'client', ip: h.ip });
+  if (h.hostname) qs.set('hostname', h.hostname);
+  if (h.mac) qs.set('mac', h.mac);
+  const add = h.flag === 'unknown' && canEdit
+    ? <Link className="btn sm scan-add" to={`/clients?${qs}`} state={{ returnTo }} onClick={onLeave}>Add as client</Link>
+    : null;
   const shownPorts = h.openPorts.slice(0, 50);
   return (
     <tr>
-      <td className="mono">{h.ip}{add && <div className="scan-add-sm">{add}</div>}</td>
-      <td className="scan-name">{h.hostname ?? (h.known && h.deviceId != null ? null : <span className="muted">—</span>)}
+      <td className="mono scan-ip st-title">
+        <span>{h.ip}</span>
+        <span className="scan-flag-sm"><Badge tone={f.tone}>{f.text}</Badge></span>
+        {add && <div className="scan-add-sm">{add}</div>}
+      </td>
+      <td className="scan-name" data-label="Host name">{h.hostname ?? (h.known && h.deviceId != null ? null : <span className="muted">—</span>)}
         {h.known && h.deviceId != null && <div><Link to={`/devices?open=${h.deviceId}`}>{h.deviceName ?? 'Open device'}</Link></div>}</td>
-      <td className="mono scan-hide-sm">{h.mac ?? '—'}</td>
-      <td className="num scan-hide-sm">{h.rttMs != null ? `${Math.round(h.rttMs)} ms` : '—'}</td>
-      <td>
+      <td className={'mono scan-hide-sm' + (h.mac ? '' : ' st-empty')} data-label="MAC">{h.mac ?? '—'}</td>
+      <td className="num scan-hide-sm st-hide" data-label="RTT">{h.rttMs != null ? `${Math.round(h.rttMs)} ms` : '—'}</td>
+      <td data-label="Open ports">
         {shownPorts.length ? (
           <div className="scan-ports">
             {shownPorts.map((p) => <span key={p.port} className="scan-port">{p.port}{p.service ? ` ${p.service}` : ''}</span>)}
@@ -260,8 +295,8 @@ const HostRow = memo(function HostRow({ h, canEdit }: { h: ScanHost; canEdit: bo
           </div>
         ) : <span className="muted">—</span>}
       </td>
-      <td><Badge tone={f.tone}>{f.text}</Badge></td>
-      <td className="scan-add-lg">{add}</td>
+      <td className="scan-flag-lg" data-label="Status"><Badge tone={f.tone}>{f.text}</Badge></td>
+      <td className={'scan-add-lg' + (add ? '' : ' st-empty')}>{add}</td>
     </tr>
   );
 });

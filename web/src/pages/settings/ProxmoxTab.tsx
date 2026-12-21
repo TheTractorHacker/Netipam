@@ -2,6 +2,7 @@ import { useCallback, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Badge, ConfirmDialog, ErrorNote, Field, Modal, Spinner, Switch, TextInput, useToast } from '../../components/kit';
 import { Empty } from '../../components/ui';
+import { useCan } from '../../auth';
 import { settingsApi, type ProxmoxProfile, type ProxmoxSave } from './api';
 import { NumberField, Result, SecretField, Section, rangeError } from './parts';
 
@@ -14,7 +15,7 @@ function Editor({ profile, onClose }: { profile: ProxmoxProfile | null; onClose:
   const toast = useToast();
   const qc = useQueryClient();
   const [f, setF] = useState<ProxmoxSave>(() => profile ? {
-    name: profile.name, enabled: profile.enabled, baseUrl: profile.baseUrl, apiTokenId: profile.apiTokenId,
+    name: profile.name, enabled: profile.enabled, baseUrl: profile.baseUrl ?? '', apiTokenId: profile.apiTokenId ?? '',
     apiTokenSecret: '', clearSecret: false, intervalSeconds: profile.intervalSeconds,
     updateExistingHostAssignments: profile.updateExistingHostAssignments, updateGuestClientType: profile.updateGuestClientType,
   } : blank());
@@ -71,18 +72,18 @@ function Editor({ profile, onClose }: { profile: ProxmoxProfile | null; onClose:
         </>
       }
     >
-      <form onSubmit={(e) => { e.preventDefault(); setTouched(true); if (!invalid) save.mutate(); }}>
+      <form noValidate onSubmit={(e) => { e.preventDefault(); setTouched(true); if (!invalid) save.mutate(); }}>
         <div className="form-grid">
           <Field label="Profile name" error={show('name')}>
             <TextInput value={f.name} placeholder="Proxmox server name" onChange={(e) => patch({ name: e.target.value })} />
           </Field>
-          <NumberField label="Interval (seconds)" hint="30-86400" value={f.intervalSeconds} min={30} max={86400} step={5}
+          <NumberField label="Interval (seconds)" hint="30-86400" value={f.intervalSeconds} min={30} max={86400} step={1}
             onChange={(v) => patch({ intervalSeconds: v })} error={show('interval')} />
-          <Field label="Proxmox URL" error={show('baseUrl')}>
-            <TextInput value={f.baseUrl} placeholder="https://proxmox.local:8006" onChange={(e) => patch({ baseUrl: e.target.value })} />
+          <Field label="Proxmox URL" hint="http(s) URL, no ? or #" error={show('baseUrl')}>
+            <TextInput inputMode="url" autoCapitalize="none" autoCorrect="off" spellCheck={false} value={f.baseUrl} placeholder="https://proxmox.local:8006" onChange={(e) => patch({ baseUrl: e.target.value })} />
           </Field>
           <Field label="API token ID" hint="e.g. root@pam!netipam" error={show('tokenId')}>
-            <TextInput value={f.apiTokenId} placeholder="user@pve!tokenId" autoComplete="off" onChange={(e) => patch({ apiTokenId: e.target.value })} />
+            <TextInput value={f.apiTokenId} placeholder="user@pve!tokenId" autoComplete="off" autoCapitalize="none" autoCorrect="off" spellCheck={false} onChange={(e) => patch({ apiTokenId: e.target.value })} />
           </Field>
           <div className="span-all">
             <SecretField label="API token secret" hasSecret={!!profile?.hasToken} value={f.apiTokenSecret ?? ''} clearPending={!!f.clearSecret}
@@ -103,6 +104,7 @@ function Editor({ profile, onClose }: { profile: ProxmoxProfile | null; onClose:
 }
 
 export default function ProxmoxTab() {
+  const admin = useCan().admin;
   const toast = useToast();
   const qc = useQueryClient();
   const { data, isLoading, error } = useQuery({ queryKey: ['settings', 'proxmox'], queryFn: settingsApi.proxmox });
@@ -122,8 +124,13 @@ export default function ProxmoxTab() {
       title="Proxmox host profiles"
       sub="Proxmox profiles can be attached to devices to auto-map host and guest relationships."
     >
+      {!admin && (
+        <p className="muted small" style={{ margin: '0 0 10px' }}>
+          Only admins can add, edit, test or delete Proxmox profiles.
+        </p>
+      )}
       <div className="row" style={{ marginBottom: 12 }}>
-        <button className="btn primary" onClick={() => setEditing('new')}>New profile</button>
+        {admin && <button className="btn primary" onClick={() => setEditing('new')}>New profile</button>}
         <button className="btn" disabled={run.isPending || !data?.some((p) => p.enabled)} onClick={() => run.mutate()}>Run updater now</button>
       </div>
 
@@ -133,21 +140,27 @@ export default function ProxmoxTab() {
       {data && data.length > 0 && (
         <div className="card flush" style={{ marginBottom: 0 }}>
           <table className="table">
-            <thead><tr><th>Name</th><th>URL</th><th>Token</th><th className="r">Interval</th><th>Status</th><th /></tr></thead>
+            <thead><tr><th>Name</th>{admin && <><th>URL</th><th>Token</th></>}<th className="r">Interval</th><th>Status</th>{admin && <th />}</tr></thead>
             <tbody>
               {data.map((p) => (
                 <tr key={p.id}>
                   <td className="strong">{p.name}</td>
-                  <td className="mono">{p.baseUrl}</td>
-                  <td><span className="mono">{p.apiTokenId}</span> {!p.hasToken && <Badge tone="warn">no secret</Badge>}</td>
+                  {admin && (
+                    <>
+                      <td className="mono">{p.baseUrl}</td>
+                      <td><span className="mono">{p.apiTokenId}</span> {!p.hasToken && <Badge tone="warn">no secret</Badge>}</td>
+                    </>
+                  )}
                   <td className="r num">{p.intervalSeconds}s</td>
                   <td><Badge tone={p.enabled ? 'ok' : 'neutral'}>{p.enabled ? 'Enabled' : 'Disabled'}</Badge></td>
-                  <td>
-                    <div className="row-actions">
-                      <button className="btn sm" onClick={() => setEditing(p)}>Edit</button>
-                      <button className="btn sm danger" onClick={() => setDeleting(p)}>Delete</button>
-                    </div>
-                  </td>
+                  {admin && (
+                    <td>
+                      <div className="row-actions">
+                        <button className="btn sm" onClick={() => setEditing(p)}>Edit</button>
+                        <button className="btn sm danger" onClick={() => setDeleting(p)}>Delete</button>
+                      </div>
+                    </td>
+                  )}
                 </tr>
               ))}
             </tbody>
@@ -159,12 +172,15 @@ export default function ProxmoxTab() {
       {deleting && (
         <ConfirmDialog
           title="Delete Proxmox profile?"
-          message={`Delete profile "${deleting.name}"? Devices marked as Proxmox host will keep their host flag but lose the instance link.`}
+          message={`Delete profile "${deleting.name}"? Devices mapped to it will stop being marked as Proxmox hosts.`}
           onClose={closeDelete}
           onConfirm={async () => {
             try {
-              await settingsApi.deleteProxmox(deleting.id);
-              toast('Proxmox profile deleted');
+              const r = await settingsApi.deleteProxmox(deleting.id);
+              toast(r.clearedHosts > 0
+                ? `Proxmox profile deleted; ${r.clearedHosts} device${r.clearedHosts === 1 ? '' : 's'} no longer marked as Proxmox host`
+                : 'Proxmox profile deleted');
+              qc.invalidateQueries({ queryKey: ['devices'] });
               qc.invalidateQueries({ queryKey: ['settings', 'proxmox'] });
               closeDelete();
             } catch (e) { toast((e as Error).message, 'bad'); }

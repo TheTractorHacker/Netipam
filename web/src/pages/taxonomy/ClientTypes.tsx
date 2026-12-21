@@ -2,7 +2,7 @@ import { useState, type FormEvent } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { taxonomyApi, type ClientTypeRow, type IconOption } from './api';
 import { PageHeader, Empty } from '../../components/ui';
-import { Badge, ConfirmDialog, ErrorNote, Field, Modal, Spinner, Switch, TextInput, Textarea, useToast } from '../../components/kit';
+import { Badge, ConfirmDialog, ErrorNote, Field, Modal, Spinner, Switch, TextInput, Textarea, focusFirstInvalid, useToast } from '../../components/kit';
 import { useCan } from '../../auth';
 import './taxonomy.css';
 
@@ -36,10 +36,14 @@ function TypeDialog({ type, onClose }: { type: ClientTypeRow | null; onClose: ()
       toast(type ? 'Client type saved.' : 'Client type added.');
       onClose();
     },
-    onError: (e: Error) => toast(e.message, 'bad'),
+    onError: (e: Error) => {
+      if (/^name|named/i.test(e.message)) { setServerName(e.message); focusFirstInvalid(document.getElementById('ct-form')); }
+      else toast(e.message, 'bad');
+    },
   });
+  const [serverName, setServerName] = useState<string | null>(null);
 
-  const nameError = touched && !name.trim() ? 'Name is required.' : null;
+  const nameError = (touched && !name.trim() ? 'Name is required.' : null) ?? serverName;
   const submit = (e: FormEvent) => {
     e.preventDefault();
     setTouched(true);
@@ -55,16 +59,17 @@ function TypeDialog({ type, onClose }: { type: ClientTypeRow | null; onClose: ()
     <Modal
       title={type ? 'Edit client type' : 'Add client type'}
       onClose={onClose}
+      dirty={!save.isSuccess && (name !== (type?.name ?? '') || description !== (type?.description ?? '') || icon !== (type?.icon ?? null) || isDevice !== (type?.isDevice ?? false) || isHost !== (type?.isHost ?? false))}
       footer={
         <>
-          <button className="btn" onClick={onClose} disabled={busy}>Cancel</button>
+          <button type="button" className="btn" onClick={onClose} disabled={busy}>Cancel</button>
           <button className="btn primary" form="ct-form" type="submit" disabled={busy}>{busy ? 'Saving…' : type ? 'Save' : 'Add'}</button>
         </>
       }
     >
       <form id="ct-form" className="tax-form" onSubmit={submit} noValidate>
         <Field label="Name" error={nameError}>
-          <TextInput value={name} onChange={(e) => setName(e.target.value)} onBlur={() => setTouched(true)} disabled={busy} aria-invalid={!!nameError} required />
+          <TextInput value={name} maxLength={100} onChange={(e) => { setName(e.target.value); setServerName(null); }} onBlur={() => setTouched(true)} disabled={busy} aria-invalid={!!nameError} required />
         </Field>
 
         <div className="field">
@@ -136,7 +141,7 @@ export default function ClientTypes() {
       )}
       {data && data.length > 0 && (
         <div className="card flush">
-          <table className="table">
+          <table className="table stack">
             <thead>
               <tr>
                 <th>Name</th><th>Is device?</th><th>Is host?</th>
@@ -148,16 +153,16 @@ export default function ClientTypes() {
             <tbody>
               {data.map((t) => (
                 <tr key={t.id}>
-                  <td><div className="tax-name"><IconBox icon={t.icon} /><span className="strong">{t.name}</span></div></td>
-                  <td>{t.isDevice ? <Badge tone="ok">Yes</Badge> : <Badge>No</Badge>}</td>
-                  <td>{t.isHost ? <Badge tone="ok">Yes</Badge> : <Badge>No</Badge>}</td>
-                  <td className="tax-desc tax-hide-sm">{t.description}</td>
-                  <td className="num">{t.assigned > 0 ? t.assigned : <span className="muted">0</span>}</td>
+                  <td className="st-title"><div className="tax-name"><IconBox icon={t.icon} /><span className="strong">{t.name}</span></div></td>
+                  <td data-label="Is device?">{t.isDevice ? <Badge tone="ok">Yes</Badge> : <Badge>No</Badge>}</td>
+                  <td data-label="Is host?">{t.isHost ? <Badge tone="ok">Yes</Badge> : <Badge>No</Badge>}</td>
+                  <td className={'tax-desc tax-hide-sm' + (t.description ? '' : ' st-empty')} data-label="Description">{t.description}</td>
+                  <td className="num" data-label="In use">{t.assigned > 0 ? t.assigned : <span className="muted">0</span>}</td>
                   {edit && (
-                    <td>
+                    <td className="st-actions">
                       <div className="row-actions">
                         <button className="btn sm" onClick={() => setEditing(t)} aria-label={`Edit ${t.name}`}>Edit</button>
-                        <button className="btn sm" onClick={() => askDelete(t)} aria-label={`Delete ${t.name}`}>Delete</button>
+                        <button className="btn sm act-del" onClick={() => askDelete(t)} aria-label={`Delete ${t.name}`}>Delete</button>
                       </div>
                     </td>
                   )}

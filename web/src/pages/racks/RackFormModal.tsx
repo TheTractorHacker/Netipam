@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { Field, Modal, Select, Textarea, TextInput, useToast } from '../../components/kit';
+import { Field, Modal, Select, Textarea, TextInput, apiFieldErrors, focusFirstInvalid, useToast } from '../../components/kit';
 import { racksApi, type RackRow } from './api';
 
 export default function RackFormModal({ rack, onClose }: { rack?: RackRow; onClose: () => void }) {
@@ -27,13 +27,20 @@ export default function RackFormModal({ rack, onClose }: { rack?: RackRow; onClo
       toast(rack ? 'Rack saved.' : 'Rack added.');
       onClose();
     },
-    onError: (e: Error) => toast(e.message, 'bad'),
+    onError: (e: Error) => {
+      const keyed = apiFieldErrors(e);
+      const field = keyed?.rackUnits || /size|units|\bU\b/i.test(e.message) ? 'units' : keyed?.name || /^name|named/i.test(e.message) ? 'name' : null;
+      if (field) { setServer({ field, message: e.message }); focusFirstInvalid(document.getElementById('rack-form')); }
+      else toast(e.message, 'bad');
+    },
   });
+  const [server, setServer] = useState<{ field: 'name' | 'units'; message: string } | null>(null);
+  const dirty = name !== (rack?.name ?? '') || description !== (rack?.description ?? '') || locationId !== (rack?.locationId?.toString() ?? '') || units !== (rack?.rackUnits?.toString() ?? '');
 
   const submit = (e: React.FormEvent) => {
     e.preventDefault();
     setTouched(true);
-    if (nameErr || unitsErr) return;
+    if (nameErr || unitsErr) { focusFirstInvalid(document.getElementById('rack-form')); return; }
     save.mutate();
   };
 
@@ -41,6 +48,7 @@ export default function RackFormModal({ rack, onClose }: { rack?: RackRow; onClo
     <Modal
       title={rack ? 'Edit rack' : 'Add rack'}
       onClose={onClose}
+      dirty={dirty && !save.isSuccess}
       footer={
         <>
           <button type="button" className="btn" onClick={onClose} disabled={save.isPending}>Cancel</button>
@@ -49,8 +57,8 @@ export default function RackFormModal({ rack, onClose }: { rack?: RackRow; onClo
       }
     >
       <form id="rack-form" className="racks-form" onSubmit={submit} noValidate>
-        <Field label="Name" error={touched ? nameErr : null}>
-          <TextInput maxLength={100} value={name} onChange={(e) => setName(e.target.value)} disabled={save.isPending} required />
+        <Field label="Name" error={(touched ? nameErr : null) ?? (server?.field === 'name' ? server.message : null)}>
+          <TextInput maxLength={100} value={name} onChange={(e) => { setName(e.target.value); setServer(null); }} disabled={save.isPending} required />
         </Field>
         <Field label="Location">
           <Select value={locationId} onChange={(e) => setLocationId(e.target.value)} disabled={save.isPending}>
@@ -61,8 +69,8 @@ export default function RackFormModal({ rack, onClose }: { rack?: RackRow; onClo
         <Field label="Description">
           <Textarea maxLength={500} value={description} onChange={(e) => setDescription(e.target.value)} disabled={save.isPending} />
         </Field>
-        <Field label="Rack size (U)" hint="Leave blank for default size (42U)." error={touched ? unitsErr : null}>
-          <TextInput type="number" min={1} max={60} value={units} onChange={(e) => setUnits(e.target.value)} disabled={save.isPending} />
+        <Field label="Rack size (U)" hint="Leave blank for default size (42U)." error={(touched ? unitsErr : null) ?? (server?.field === 'units' ? server.message : null)}>
+          <TextInput type="number" min={1} max={60} inputMode="numeric" value={units} onChange={(e) => { setUnits(e.target.value); setServer(null); }} disabled={save.isPending} />
         </Field>
       </form>
     </Modal>

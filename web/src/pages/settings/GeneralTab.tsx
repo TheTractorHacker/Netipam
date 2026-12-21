@@ -39,7 +39,7 @@ export default function GeneralTab({ data }: { data: SettingsBundle }) {
       </Section>
 
       <Section title="General" sub="Applies to everyone using this Netipam instance.">
-        <form onSubmit={(e) => { e.preventDefault(); if (!invalid) save.mutate(); }}>
+        <form noValidate onSubmit={(e) => { e.preventDefault(); if (!invalid) save.mutate(); }}>
           <div className="form-grid">
             <Field label="Application name" hint="Shown as the browser tab title and in the classic UI top bar">
               <TextInput value={draft.siteTitle} placeholder="Netipam" onChange={(e) => patch({ siteTitle: e.target.value })} />
@@ -49,12 +49,12 @@ export default function GeneralTab({ data }: { data: SettingsBundle }) {
                 {formats.map((f) => <option key={f} value={f}>{f === 'yyyy-MM-ddTHH:mm:ss' ? 'ISO-like (yyyy-MM-ddTHH:mm:ss)' : f}</option>)}
               </Select>
             </Field>
-            <NumberField label="Auto-refresh (seconds, 0 = off)" value={draft.uiAutoRefreshSeconds} min={0} max={3600} step={5}
+            <NumberField label="Auto-refresh (seconds, 0 = off)" value={draft.uiAutoRefreshSeconds} min={0} max={3600} step={1}
               onChange={(v) => patch({ uiAutoRefreshSeconds: v })} error={errs.refresh} />
             <NumberField label="Available IPs shown per subnet" hint="Next free addresses listed on the Subnets page"
               value={draft.subnetFreeIpDisplayCount} min={1} max={50} onChange={(v) => patch({ subnetFreeIpDisplayCount: v })} error={errs.free} />
             <NumberField label="Keep updater logs (hours)" hint="24 = one day, 168 = one week, 720 = 30 days"
-              value={draft.updaterLogRetentionHours} min={1} max={8760} step={24} onChange={(v) => patch({ updaterLogRetentionHours: v })} error={errs.keep} />
+              value={draft.updaterLogRetentionHours} min={1} max={8760} step={1} onChange={(v) => patch({ updaterLogRetentionHours: v })} error={errs.keep} />
             <Field label="Classic UI theme" hint="Only affects the classic Blazor interface">
               <Select value={draft.themeName} onChange={(e) => patch({ themeName: e.target.value })}>
                 {data.themes.map((t) => <option key={t.name} value={t.name}>{t.displayName}</option>)}

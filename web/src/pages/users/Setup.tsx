@@ -59,7 +59,7 @@ export default function Setup() {
               <p className="muted" style={{ margin: '4px 0 0' }}>First-time setup. Create the initial admin account.</p>
             </div>
             <Field label="Username">
-              <TextInput autoFocus autoComplete="username" value={username} onChange={(e) => setUsername(e.target.value)} />
+              <TextInput autoFocus autoComplete="username" autoCapitalize="none" autoCorrect="off" spellCheck={false} value={username} onChange={(e) => setUsername(e.target.value)} />
             </Field>
             <Field label="Password">
               <TextInput type="password" autoComplete="new-password" value={password} onChange={(e) => setPassword(e.target.value)} />

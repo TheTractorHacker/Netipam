@@ -6,7 +6,33 @@ import { useCan } from '../../auth';
 import { PageHeader, Empty } from '../../components/ui';
 import {
   Modal, ConfirmDialog, Field, TextInput, Textarea, Spinner, ErrorNote, Badge, useToast, useDebounced,
+  inputHints, focusFirstInvalid, apiFieldErrors,
 } from '../../components/kit';
+
+type FieldKey = keyof SubnetInput | 'form';
+/** Which field a server message is about: uses { errors } / { field } when the API sends them, else the message wording. */
+function serverField(err: unknown): { field: FieldKey; message: string } {
+  const message = err instanceof Error ? err.message : 'Save failed.';
+  const keyed = apiFieldErrors(err);
+  if (keyed) {
+    const [k, v] = Object.entries(keyed)[0];
+    const map: Record<string, FieldKey> = { dhcpstart: 'dhcpRangeStart', dhcpend: 'dhcpRangeEnd', vlan: 'vlanId' };
+    const key = (map[k.toLowerCase()] ?? k) as FieldKey;
+    return { field: key in blank ? key : 'form', message: v };
+  }
+  const m = message.toLowerCase();
+  const field: FieldKey =
+    m.startsWith('name') ? 'name'
+    : m.includes('cidr') || m.includes('overlap') || m.includes('prefix') ? 'cidr'
+    : m.startsWith('vlan') ? 'vlanId'
+    : m.startsWith('dhcp start') || m.startsWith('set both dhcp') || m.startsWith('dhcp range') ? 'dhcpRangeStart'
+    : m.startsWith('dhcp end') ? 'dhcpRangeEnd'
+    : m.startsWith('dns 1') ? 'dns1'
+    : m.startsWith('dns 2') ? 'dns2'
+    : m.startsWith('description') ? 'description'
+    : 'form';
+  return { field, message };
+}
 
 const blank: SubnetInput = { name: '', cidr: '', description: '', vlanId: null, dhcpRangeStart: '', dhcpRangeEnd: '', dns1: '', dns2: '' };
 
@@ -22,7 +48,14 @@ function SubnetForm({ subnet, onClose }: { subnet: SubnetRow | null; onClose: ()
   const toast = useToast();
   const [f, setF] = useState<SubnetInput>(subnet ? fromRow(subnet) : blank);
   const [touched, setTouched] = useState(false);
-  const set = <K extends keyof SubnetInput>(k: K, v: SubnetInput[K]) => setF((p) => ({ ...p, [k]: v }));
+  const [server, setServer] = useState<{ field: FieldKey; message: string } | null>(null);
+  const set = <K extends keyof SubnetInput>(k: K, v: SubnetInput[K]) => {
+    setF((p) => ({ ...p, [k]: v }));
+    if (server && (server.field === k || server.field === 'form')) setServer(null);
+  };
+  const initial = useState(f)[0];
+  const dirty = (Object.keys(f) as (keyof SubnetInput)[]).some((k) => f[k] !== initial[k]);
+  const sErr = (k: FieldKey) => (server?.field === k ? server.message : null);
 
   const dc = useDebounced(f.cidr.trim(), 200);
   const preview = useQuery({ queryKey: ['subnets', 'cidr', dc], queryFn: () => subnetsApi.cidr(dc), enabled: dc.length > 0 });
@@ -39,12 +72,18 @@ function SubnetForm({ subnet, onClose }: { subnet: SubnetRow | null; onClose: ()
       toast(subnet ? 'Subnet saved' : 'Subnet added');
       onClose();
     },
-    onError: (e: Error) => toast(e.message, 'bad'),
+    onError: (e: Error) => {
+      const s = serverField(e);
+      setServer(s);
+      if (s.field === 'form') toast(s.message, 'bad');
+      else focusFirstInvalid(document.querySelector('.subnets-form'));
+    },
   });
 
   const submit = () => {
     setTouched(true);
-    if (nameError || cidrError || vlanError || preview.isFetching) return;
+    if (nameError || cidrError || vlanError) { focusFirstInvalid(document.querySelector('.subnets-form')); return; }
+    if (preview.isFetching) return;
     save.mutate();
   };
   const p = preview.data;
@@ -53,21 +92,23 @@ function SubnetForm({ subnet, onClose }: { subnet: SubnetRow | null; onClose: ()
     <Modal
       title={subnet ? 'Edit subnet' : 'Add subnet'}
       onClose={onClose}
+      dirty={dirty && !save.isSuccess}
       footer={
         <>
-          <button className="btn" onClick={onClose} disabled={save.isPending}>Cancel</button>
-          <button className="btn primary" onClick={submit} disabled={save.isPending}>
+          <button type="button" className="btn" onClick={onClose} disabled={save.isPending}>Cancel</button>
+          <button type="button" className="btn primary" onClick={submit} disabled={save.isPending}>
             {save.isPending ? 'Saving…' : subnet ? 'Save' : 'Add subnet'}
           </button>
         </>
       }
     >
-      <form className="subnets-form" onSubmit={(e) => { e.preventDefault(); submit(); }}>
-        <Field label="Name" error={touched ? nameError : null}>
-          <TextInput value={f.name} onChange={(e) => set('name', e.target.value)} disabled={save.isPending} />
+      <form className="subnets-form" noValidate onSubmit={(e) => { e.preventDefault(); submit(); }}>
+        {server?.field === 'form' && <div className="error" role="alert">{server.message}</div>}
+        <Field label="Name" error={(touched ? nameError : null) ?? sErr('name')}>
+          <TextInput value={f.name} onChange={(e) => set('name', e.target.value)} disabled={save.isPending} maxLength={200} enterKeyHint="next" />
         </Field>
-        <Field label="CIDR" hint="e.g. 192.168.1.0/24" error={touched || f.cidr ? cidrError : null}>
-          <TextInput className="mono" value={f.cidr} onChange={(e) => set('cidr', e.target.value)} disabled={save.isPending} />
+        <Field label="CIDR" hint="e.g. 192.168.1.0/24" error={(touched || f.cidr ? cidrError : null) ?? sErr('cidr')}>
+          <TextInput className="mono" value={f.cidr} onChange={(e) => set('cidr', e.target.value)} disabled={save.isPending} {...inputHints.cidr} placeholder="192.168.1.0/24" />
         </Field>
         {p?.valid && dc === f.cidr.trim() && (
           <dl className="subnets-preview">
@@ -78,19 +119,19 @@ function SubnetForm({ subnet, onClose }: { subnet: SubnetRow | null; onClose: ()
           </dl>
         )}
         <div className="subnets-form-grid">
-          <Field label="DHCP start" hint="e.g. 192.168.1.50">
-            <TextInput className="mono" value={f.dhcpRangeStart} onChange={(e) => set('dhcpRangeStart', e.target.value)} disabled={save.isPending} />
+          <Field label="DHCP start" hint="e.g. 192.168.1.50" error={sErr('dhcpRangeStart')}>
+            <TextInput className="mono" value={f.dhcpRangeStart} onChange={(e) => set('dhcpRangeStart', e.target.value)} disabled={save.isPending} {...inputHints.ip} />
           </Field>
-          <Field label="DHCP end" hint="e.g. 192.168.1.200">
-            <TextInput className="mono" value={f.dhcpRangeEnd} onChange={(e) => set('dhcpRangeEnd', e.target.value)} disabled={save.isPending} />
+          <Field label="DHCP end" hint="e.g. 192.168.1.200" error={sErr('dhcpRangeEnd')}>
+            <TextInput className="mono" value={f.dhcpRangeEnd} onChange={(e) => set('dhcpRangeEnd', e.target.value)} disabled={save.isPending} {...inputHints.ip} />
           </Field>
-          <Field label="DNS 1" hint="IP, or “Auto”">
-            <TextInput className="mono" value={f.dns1} onChange={(e) => set('dns1', e.target.value)} disabled={save.isPending} />
+          <Field label="DNS 1" hint="IP, or “Auto”" error={sErr('dns1')}>
+            <TextInput className="mono" value={f.dns1} onChange={(e) => set('dns1', e.target.value)} disabled={save.isPending} {...inputHints.hostname} />
           </Field>
-          <Field label="DNS 2">
-            <TextInput className="mono" value={f.dns2} onChange={(e) => set('dns2', e.target.value)} disabled={save.isPending} />
+          <Field label="DNS 2" error={sErr('dns2')}>
+            <TextInput className="mono" value={f.dns2} onChange={(e) => set('dns2', e.target.value)} disabled={save.isPending} {...inputHints.hostname} />
           </Field>
-          <Field label="VLAN ID" hint="1–4094" error={vlanError}>
+          <Field label="VLAN ID" hint="1–4094" error={vlanError ?? sErr('vlanId')}>
             <TextInput
               type="number" min={1} max={4094} inputMode="numeric" value={f.vlanId ?? ''}
               onChange={(e) => set('vlanId', e.target.value === '' ? null : Number(e.target.value))}
@@ -98,7 +139,7 @@ function SubnetForm({ subnet, onClose }: { subnet: SubnetRow | null; onClose: ()
             />
           </Field>
         </div>
-        <Field label="Description">
+        <Field label="Description" error={sErr('description')}>
           <Textarea value={f.description} onChange={(e) => set('description', e.target.value)} disabled={save.isPending} />
         </Field>
         <button type="submit" hidden />
@@ -115,6 +156,11 @@ function Util({ s }: { s: SubnetRow }) {
     <div className="subnets-util" title={`${s.usedIps} of ${s.usable} usable addresses in use`}>
       <div className="subnets-bar"><span className={tone} style={{ width: `${Math.max(pct, s.usedIps > 0 ? 2 : 0)}%` }} /></div>
       <span className="num small">{s.usedIps.toLocaleString()} / {s.usable.toLocaleString()}{(s.seenIps ?? 0) > 0 && <span className="muted" title="Addresses a scan found answering that have no device record"> +{s.seenIps} unmanaged</span>}</span>
+      {s.freeIps != null && (
+        <span className="muted small num" title={(s.reservedIps ?? 0) > 0 ? `${s.reservedIps} reserved or deprecated addresses are not counted as free` : undefined}>
+          {s.freeIps.toLocaleString()} free{(s.reservedIps ?? 0) > 0 ? ` · ${s.reservedIps} reserved` : ''}
+        </span>
+      )}
     </div>
   );
 }
@@ -163,7 +209,7 @@ export default function Subnets() {
       />
 
       <div className="toolbar">
-        <input className="search" aria-label="Filter subnets" placeholder="Filter by name, CIDR, VLAN, DNS…" value={q} onChange={(e) => setQ(e.target.value)} />
+        <input className="search" type="search" autoCapitalize="none" autoCorrect="off" spellCheck={false} aria-label="Filter subnets" placeholder="Filter by name, CIDR, VLAN, DNS…" value={q} onChange={(e) => setQ(e.target.value)} />
         {admin && data && (
           <label className="subnets-free">
             <span className="muted small">Next free IPs shown</span>
@@ -191,7 +237,7 @@ export default function Subnets() {
       {data && data.items.length > 0 && items.length === 0 && <Empty>No subnets match “{q}”.</Empty>}
       {items.length > 0 && (
         <div className="card flush">
-          <table className="table subnets-table">
+          <table className="table stack subnets-table">
             <thead>
               <tr>
                 <th>Name</th><th>Network</th><th>Utilisation</th>
@@ -202,27 +248,27 @@ export default function Subnets() {
             <tbody>
               {items.map((s) => (
                 <tr key={s.id}>
-                  <td>
+                  <td className="st-title">
                     <Link to={`/subnets/${s.id}/ips`} className="strong">{s.name}</Link>
                     {s.description && <div className="muted small subnets-desc">{s.description}</div>}
                   </td>
-                  <td>
+                  <td data-label="Network">
                     <div className="mono">{s.cidr}{!s.validCidr && <span className="pill warn">invalid</span>}{s.vlanId !== null && <span className="muted small"> · VLAN {s.vlanId}</span>}</div>
                     <div className="mono small muted">{s.usableRange ?? '—'}</div>
                   </td>
-                  <td><Util s={s} /></td>
-                  <td className="c num" title={`${s.clients} clients, ${s.devices} devices`}>{s.clients + s.devices}<div className="muted small">{s.devices}d · {s.clients}c</div></td>
-                  <td className="c num">{s.offline > 0 ? <Badge tone="bad">{s.offline}</Badge> : <span className="muted">0</span>}</td>
-                  <td className="small">
+                  <td data-label="Usage"><Util s={s} /></td>
+                  <td className="c num" data-label="Hosts" title={`${s.clients} clients, ${s.devices} devices`}>{s.clients + s.devices}<div className="muted small">{s.devices}d · {s.clients}c</div></td>
+                  <td className="c num" data-label="Offline">{s.offline > 0 ? <Badge tone="bad">{s.offline}</Badge> : <span className="muted">0</span>}</td>
+                  <td className="small" data-label="DHCP / DNS">
                     <div className="mono">{s.dhcpRangeStart && s.dhcpRangeEnd ? `${s.dhcpRangeStart} – ${s.dhcpRangeEnd}` : s.dhcpRangeStart || s.dhcpRangeEnd || <span className="muted">no DHCP range</span>}</div>
                     <div className="muted"><Dns s={s} /></div>
                   </td>
-                  <td className="mono small">{s.nextFreeIps.length ? s.nextFreeIps.map((ip) => <div key={ip}>{ip}</div>) : <span className="muted">none free</span>}</td>
-                  <td>
+                  <td className="mono small" data-label="Next free">{s.nextFreeIps.length ? s.nextFreeIps.map((ip) => <div key={ip}>{ip}</div>) : <span className="muted">none free</span>}</td>
+                  <td className="st-actions">
                     <div className="row-actions">
                       <Link className="btn sm" to={`/subnets/${s.id}/ips`}>IPs</Link>
                       {edit && <button className="btn sm" onClick={() => setForm(s)} aria-label={`Edit ${s.name}`}>Edit</button>}
-                      {edit && <button className="btn sm" onClick={() => setDel(s)} aria-label={`Delete ${s.name}`}>Delete</button>}
+                      {edit && <button className="btn sm act-del" onClick={() => setDel(s)} aria-label={`Delete ${s.name}`}>Delete</button>}
                     </div>
                   </td>
                 </tr>

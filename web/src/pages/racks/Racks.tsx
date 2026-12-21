@@ -62,30 +62,30 @@ export default function Racks() {
       {q.data && racks.length === 0 && <Empty>No racks yet.{edit && <> <button className="btn link-btn" onClick={() => setForm('new')}>Add the first rack</button>.</>}</Empty>}
       {racks.length > 0 && (
         <div className="card flush">
-          <table className="table">
+          <table className="table stack">
             <thead>
               <tr><th>Name</th><th>Location</th><th>Description</th><th>Size (U)</th><th>Items</th><th>U used</th><th>U free</th><th aria-label="Actions" /></tr>
             </thead>
             <tbody>
               {racks.map((r) => (
                 <tr key={r.id}>
-                  <td className="strong"><Link to={`/racks/view/${r.id}`}>{r.name}</Link></td>
-                  <td>{r.location ?? '—'}</td>
-                  <td className="muted">{r.description ?? '—'}</td>
-                  <td className="num">{r.rackUnits ?? `Default (${q.data!.defaultUnits})`}</td>
-                  <td className="num">{r.deviceCount}</td>
-                  <td className="num">
+                  <td className="strong st-title"><Link to={`/racks/view/${r.id}`}>{r.name}</Link></td>
+                  <td data-label="Location">{r.location ?? '—'}</td>
+                  <td className={'muted' + (r.description ? '' : ' st-empty')} data-label="Description">{r.description ?? '—'}</td>
+                  <td className="num" data-label="Size (U)">{r.rackUnits ?? `Default (${q.data!.defaultUnits})`}</td>
+                  <td className="num" data-label="Items">{r.deviceCount}</td>
+                  <td className="num" data-label="U used">
                     <div className="racks-meter" title={`${r.usedUnits} of ${r.totalUnits} U used`}>
                       <span>{r.usedUnits}</span>
                       <div className="racks-bar"><div style={{ width: `${Math.min(100, (r.usedUnits / r.totalUnits) * 100)}%` }} /></div>
                     </div>
                   </td>
-                  <td className="num">{r.freeUnits}</td>
-                  <td>
+                  <td className="num" data-label="U free">{r.freeUnits}</td>
+                  <td className="st-actions">
                     <div className="row-actions">
                       <Link className="btn sm" to={`/racks/view/${r.id}`}>View</Link>
                       {edit && <button className="btn sm" onClick={() => setForm(r)}>Edit</button>}
-                      {edit && <button className="btn sm" onClick={() => askDelete(r)}>Delete</button>}
+                      {edit && <button className="btn sm act-del" onClick={() => askDelete(r)}>Delete</button>}
                     </div>
                   </td>
                 </tr>

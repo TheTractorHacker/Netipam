@@ -37,7 +37,7 @@ export default function Login() {
         <p className="muted">Sign in to your network inventory.</p>
         <label>
           Username
-          <input autoFocus autoComplete="username" value={username} onChange={(e) => setUsername(e.target.value)} />
+          <input autoFocus autoComplete="username" autoCapitalize="none" autoCorrect="off" spellCheck={false} value={username} onChange={(e) => setUsername(e.target.value)} />
         </label>
         <label>
           Password

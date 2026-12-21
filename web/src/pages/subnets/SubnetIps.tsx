@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
-import { Link, useParams, useSearchParams } from 'react-router-dom';
+import { Link, useLocation, useParams, useSearchParams } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { subnetsApi, type IpBlock, type IpDevice, type IpRow, type IpStatus } from './api';
 import { useCan } from '../../auth';
@@ -245,7 +245,18 @@ function ReservationForm({ subnetId, row, onClose }: { subnetId: number; row: Ip
   );
 }
 
+function addLink(kind: 'device' | 'client', ip: string, obs?: { hostname: string | null; mac: string | null } | null) {
+  const qs = new URLSearchParams({ add: kind, ip });
+  if (obs?.hostname) qs.set('hostname', obs.hostname);
+  if (obs?.mac) qs.set('mac', obs.mac);
+  return `/${kind === 'device' ? 'devices' : 'clients'}?${qs}`;
+}
+
 function IpDetail({ subnetId, row, canEdit, tips, onClose }: { subnetId: number; row: IpRow; canEdit: boolean; tips: boolean; onClose: () => void }) {
+  const loc = useLocation();
+  // Opening an add dialog from here replaces this dialog's history entry; closing it comes back to this page.
+  const state = { returnTo: loc.pathname + loc.search };
+  const free = !row.isUsed && (row.status === 'available' || row.status === 'dhcp' || row.status === 'seen');
   return (
     <Modal title={row.ip} onClose={onClose} wide={row.isUsed}>
       <div className="subnets-detail">
@@ -268,7 +279,7 @@ function IpDetail({ subnetId, row, canEdit, tips, onClose }: { subnetId: number;
               <dt>Last seen</dt><dd>{absRel(d.lastSeenAt)}</dd>
               <dt>Last online</dt><dd>{absRel(d.lastOnlineAt)}</dd>
             </dl>
-            <div><Link to={`/devices?q=${encodeURIComponent(d.name)}`} className="small">Find in {d.isDevice ? 'devices' : 'clients'}</Link></div>
+            <div><Link to={`/${d.isDevice ? 'devices' : 'clients'}?open=${d.id}`} replace className="small">Open {d.isDevice ? 'device' : 'client'}</Link></div>
           </section>
         ))}
         {!row.isUsed && row.observation && (
@@ -280,9 +291,15 @@ function IpDetail({ subnetId, row, canEdit, tips, onClose }: { subnetId: number;
               <dt>Open ports</dt><dd>{row.observation.ports.length ? row.observation.ports.join(', ') : '—'}</dd>
               <dt>Last seen</dt><dd>{absRel(row.observation.lastSeenUtc)}</dd>
             </dl>
-            {canEdit && <div><Link className="btn primary sm" to={`/clients?add=client&ip=${row.ip}`}>Add as client</Link></div>}
           </section>
         )}
+        {canEdit && free && (
+          <div className="subnets-add">
+            <Link className="btn primary" to={addLink('client', row.ip, row.observation)} state={state} replace>Add client here</Link>
+            <Link className="btn" to={addLink('device', row.ip, row.observation)} state={state} replace>Add device here</Link>
+          </div>
+        )}
+        {canEdit && !row.isUsed && <h3 className="subnets-subhead">{free ? 'Or reserve this address' : 'Reservation'}</h3>}
         {!row.isUsed && (canEdit ? (
           <ReservationForm subnetId={subnetId} row={row} onClose={onClose} />
         ) : (
@@ -405,8 +422,8 @@ export default function SubnetIpsPage() {
         <div className="error" role="alert">{data.error}</div>
       ) : showBlocks ? (
         <>
-          <div className="stats">
-            <Stat label="Usable IPs" value={blocks.reduce((a, b) => a + b.usable, 0)} />
+          <div className="stats subnets-stats">
+            <Stat label="Usable" value={blocks.reduce((a, b) => a + b.usable, 0)} />
             <Stat label="Used" value={blocks.reduce((a, b) => a + b.used, 0)} tone="info" />
             {blocks.some((b) => (b.seen ?? 0) > 0) && <Stat label="Unmanaged" value={blocks.reduce((a, b) => a + (b.seen ?? 0), 0)} tone="warn" />}
             <Stat label="Free" value={blocks.reduce((a, b) => a + b.free, 0)} />
@@ -435,16 +452,17 @@ export default function SubnetIpsPage() {
               )}
             </div>
           )}
-          <div className="stats">
-            <Stat label="Usable IPs" value={rows.length} />
+          <div className="stats subnets-stats">
+            <Stat label="Usable" value={rows.length} />
             <Stat label="Used" value={used} tone="info" />
             {rows.some((r) => r.status === 'seen') && <Stat label="Unmanaged" value={rows.filter((r) => r.status === 'seen').length} tone="warn" />}
+            {/* Same rule as SubnetOccupancy: DHCP pool space (configured range or a DHCP mark) is free; Reserved and Deprecated marks and unmanaged addresses are taken. */}
             <Stat label="Free" value={rows.filter((r) => !r.isUsed && (r.status === 'available' || r.status === 'dhcp')).length} />
             <Stat label="Offline" value={rows.filter((r) => r.isUsed && !r.online).length} tone="bad" />
           </div>
 
           <div className="subnets-filters">
-            <input className="search" aria-label="Search IPs" placeholder="Search IP, name, hostname, MAC, connection…" value={q} onChange={(e) => setQ(e.target.value)} />
+            <input className="search" type="search" autoCapitalize="none" autoCorrect="off" spellCheck={false} enterKeyHint="search" aria-label="Search IPs" placeholder="Search IP, name, hostname, MAC, connection…" value={q} onChange={(e) => setQ(e.target.value)} />
             <Select aria-label="View" value={view} onChange={(e) => setView(e.target.value as ViewMode)}>
               <option value="all">All</option><option value="used">Used</option><option value="available">Available</option><option value="seen">In use (unmanaged)</option>
               <option value="reserved">Reserved</option><option value="deprecated">Deprecated</option><option value="dhcp">DHCP</option>
@@ -493,48 +511,45 @@ export default function SubnetIpsPage() {
             <Empty>No IPs match your filters.</Empty>
           ) : (
             <div className="card flush">
-              <table className="table subnets-ips">
+              <table className="table stack subnets-ips">
                 <thead>
                   <tr><th>IP</th><th>Status</th><th>Notes</th><th>Name</th><th>Type</th><th>Hostname</th><th>MAC</th><th>Conn</th><th>Upstream</th>{edit && <th />}</tr>
                 </thead>
                 <tbody>
                   {filtered.map((r) => (
                     <tr key={r.ip}>
-                      <td className="mono">
+                      <td className="mono st-title">
                         {r.isUsed
                           ? <Stack items={r.devices} render={(d) => d.ipDisplay} />
                           : <button className="btn link-btn mono" onClick={() => setSel(r.ip)}>{r.ip}</button>}
                       </td>
-                      <td><StatusCell r={r} tips={tips} /></td>
-                      <td className="subnets-note small">{r.reservation?.notes || dash}</td>
+                      <td data-label="Status"><StatusCell r={r} tips={tips} /></td>
+                      <td className={'subnets-note small' + (r.reservation?.notes ? '' : ' st-empty')} data-label="Notes">{r.reservation?.notes || dash}</td>
                       {r.isUsed ? (
                         <>
-                          <td><Stack items={r.devices} render={(d) => d.accessHref
+                          <td data-label="Name"><Stack items={r.devices} render={(d) => d.accessHref
                             ? <a className="strong" href={d.accessHref} target="_blank" rel="noopener noreferrer">{d.name}</a>
                             : <span className="strong">{d.name}</span>} /></td>
-                          <td><Stack items={r.devices} render={(d) => d.type ?? dash} /></td>
-                          <td><Stack items={r.devices} render={(d) => d.hostname ?? dash} /></td>
-                          <td className="mono small"><Stack items={r.devices} render={(d) => d.macAddress ?? dash} /></td>
-                          <td>
+                          <td data-label="Type"><Stack items={r.devices} render={(d) => d.type ?? dash} /></td>
+                          <td data-label="Hostname"><Stack items={r.devices} render={(d) => d.hostname ?? dash} /></td>
+                          <td className="mono small" data-label="MAC"><Stack items={r.devices} render={(d) => d.macAddress ?? dash} /></td>
+                          <td data-label="Conn">
                             {new Set(r.devices.map((d) => (d.connectionType ?? '').trim().toLowerCase()).filter(Boolean)).size > 1
                               ? <Badge tone="bad">DUP</Badge>
                               : <Stack items={r.devices} render={(d) => <Conn d={d} />} />}
                           </td>
-                          <td className="small"><Stack items={r.devices} render={(d) => d.connectionDetail ?? dash} /></td>
+                          <td className="small" data-label="Upstream"><Stack items={r.devices} render={(d) => d.connectionDetail ?? dash} /></td>
                         </>
                       ) : (
-                        <><td>{dash}</td><td>{dash}</td><td>{dash}</td><td>{dash}</td><td>{dash}</td><td>{dash}</td></>
+                        <>{[0, 1, 2, 3, 4, 5].map((i) => <td key={i} className="st-empty">{dash}</td>)}</>
                       )}
                       {edit && (
-                        <td>
+                        <td className="st-actions">
                           <div className="row-actions">
                             {r.isUsed
                               ? <button className="btn sm" onClick={() => setSel(r.ip)}>Details</button>
                               : (
-                                <>
-                                  <button className="btn sm" onClick={() => setSel(r.ip)} aria-label={`Edit reservation for ${r.ip}`}>Reserve</button>
-                                                                    
-                                </>
+                                <button className="btn sm" onClick={() => setSel(r.ip)} aria-label={`Add or reserve ${r.ip}`}>{r.status === 'available' || r.status === 'dhcp' || r.status === 'seen' ? 'Add / reserve' : 'Reservation'}</button>
                               )}
                           </div>
                         </td>

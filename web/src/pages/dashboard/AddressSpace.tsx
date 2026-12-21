@@ -215,7 +215,7 @@ export default function AddressSpace({ subnets, refetchMs }: { subnets: SubnetCa
               {dev?.accessHref && <a className="btn sm" href={dev.accessHref} target="_blank" rel="noopener noreferrer">Open access link</a>}
               {edit && !row.isUsed && (row.status === 'available' || row.status === 'seen') && (
                 <>
-                  <Link className="btn primary sm" to={`/clients?add=client&ip=${row.ip}`}>Assign to a client</Link>
+                  <Link className="btn primary sm" to={`/clients?${new URLSearchParams({ add: 'client', ip: row.ip, ...(row.observation?.hostname ? { hostname: row.observation.hostname } : {}), ...(row.observation?.mac ? { mac: row.observation.mac } : {}) })}`} state={{ returnTo: '/' }}>Assign to a client</Link>
                   <button type="button" className="btn sm" disabled={reserve.isPending}
                     onClick={() => reserve.mutate({ id: pick.subnetId, ip: row.ip, status: 'Reserved' })}>Reserve</button>
                 </>

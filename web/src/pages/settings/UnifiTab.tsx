@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Badge, Field, Select, Switch, TextInput, useToast } from '../../components/kit';
-import { settingsApi, type SettingsBundle, type UnifiSave } from './api';
+import { settingsApi, type SettingsBundle, type UnifiSave, type UnifiStatus } from './api';
 import { NumberField, Result, SecretField, Section, rangeError, useDraft } from './parts';
 
 type Draft = Omit<UnifiSave, 'password' | 'apiKey' | 'clearPassword' | 'clearApiKey'> & {
@@ -18,18 +18,70 @@ const SYNC: { key: keyof Draft; label: string }[] = [
   { key: 'syncModel', label: 'Model' },
 ];
 
+function useUnifiStatus(data: SettingsBundle) {
+  return useQuery({
+    queryKey: ['settings', 'unifi-status'], queryFn: settingsApi.unifiStatus,
+    initialData: data.unifi.status, refetchInterval: 5000,
+  });
+}
+
+function StatusLine({ status }: { status: UnifiStatus }) {
+  const last = status.lastRunUtc ? new Date(status.lastRunUtc) : null;
+  return (
+    <span className="grow row muted small">
+      <Badge tone={status.lastError ? 'bad' : last ? 'ok' : 'neutral'}>{status.lastError ? 'Error' : last ? 'OK' : 'Never run'}</Badge>
+      <span>
+        Last run: {last ? last.toLocaleString() : '—'}
+        {status.lastError ? ` • ${status.lastError}` : last ? ` • Changed: ${status.lastChangedCount}` : ''}
+      </span>
+    </span>
+  );
+}
+
+/** Editors: connection details and updater configuration are Admin-only; they can still see status and run the updater. */
+function UnifiReadOnly({ data }: { data: SettingsBundle }) {
+  const toast = useToast();
+  const status = useUnifiStatus(data);
+  const u = data.unifi;
+  const run = useMutation({
+    mutationFn: settingsApi.runUnifi,
+    onSuccess: () => { toast('Updater triggered. It will run shortly.', 'info'); setTimeout(() => status.refetch(), 4000); },
+    onError: (e: Error) => toast(e.message, 'bad'),
+  });
+  const on = SYNC.filter((s) => u[s.key as keyof typeof u] === true).map((s) => s.label);
+  return (
+    <Section title="UniFi" sub="Scheduled sync of device state from UniFi.">
+      <div>
+        <p className="muted small" style={{ margin: '0 0 10px' }}>
+          Only admins can view or change the UniFi connection and updater settings.
+        </p>
+        <p className="small" style={{ margin: '0 0 10px' }}>
+          {!u.configured ? 'No UniFi controller is configured yet.'
+            : u.updaterEnabled ? `Updater runs every ${u.updaterIntervalSeconds}s. Syncs: ${on.length ? on.join(', ') : 'nothing'}.`
+            : 'Scheduled updates are paused.'}
+        </p>
+        <div className="settings-foot">
+          <StatusLine status={status.data} />
+          <button type="button" className="btn" disabled={run.isPending || !u.configured} onClick={() => run.mutate()}>Run updater now</button>
+        </div>
+      </div>
+    </Section>
+  );
+}
+
 export default function UnifiTab({ data }: { data: SettingsBundle }) {
+  return data.unifi.canManage ? <UnifiEditor data={data} /> : <UnifiReadOnly data={data} />;
+}
+
+function UnifiEditor({ data }: { data: SettingsBundle }) {
   const toast = useToast();
   const qc = useQueryClient();
-  const { hasPassword, hasApiKey, status: _s, ...rest } = data.unifi; void _s;
+  const { hasPassword, hasApiKey, status: _s, canManage: _c, configured: _g, ...rest } = data.unifi; void _s; void _c; void _g;
   const server: Draft = { ...rest, password: '', apiKey: '', clearPassword: false, clearApiKey: false };
   const { draft, patch, dirty, reset } = useDraft(server);
   const [test, setTest] = useState<{ ok: boolean; message: string } | null>(null);
 
-  const status = useQuery({
-    queryKey: ['settings', 'unifi-status'], queryFn: settingsApi.unifiStatus,
-    initialData: data.unifi.status, refetchInterval: 5000,
-  });
+  const status = useUnifiStatus(data);
 
   const apiKeyMode = draft.authMode === 'ApiKey';
   const intervalErr = draft.updaterEnabled ? rangeError(draft.updaterIntervalSeconds, 30, 86400) : null;
@@ -55,15 +107,13 @@ export default function UnifiTab({ data }: { data: SettingsBundle }) {
     onError: (e: Error) => toast(e.message, 'bad'),
   });
 
-  const last = status.data.lastRunUtc ? new Date(status.data.lastRunUtc) : null;
-
   return (
-    <form onSubmit={(e) => { e.preventDefault(); if (!invalid) save.mutate(); }}>
+    <form noValidate onSubmit={(e) => { e.preventDefault(); if (!invalid) save.mutate(); }}>
       <Section title="UniFi connection" sub={<>Recommended: a dedicated UniFi account with <b>local access</b> and <b>view-only</b> permissions to Network.</>}>
         <div>
           <div className="form-grid">
             <Field label="Access URL" hint="UniFi OS or gateway console URL">
-              <TextInput value={draft.baseUrl ?? ''} placeholder="https://192.168.1.1" onChange={(e) => patch({ baseUrl: e.target.value })} />
+              <TextInput inputMode="url" autoCapitalize="none" autoCorrect="off" spellCheck={false} value={draft.baseUrl ?? ''} placeholder="https://192.168.1.1" onChange={(e) => patch({ baseUrl: e.target.value })} />
             </Field>
             <Field label="Auth mode">
               <Select value={draft.authMode} onChange={(e) => patch({ authMode: e.target.value as 'Session' | 'ApiKey' })}>
@@ -72,7 +122,7 @@ export default function UnifiTab({ data }: { data: SettingsBundle }) {
               </Select>
             </Field>
             <Field label="Site name" hint="Often “default”">
-              <TextInput value={draft.siteName ?? ''} placeholder="default" onChange={(e) => patch({ siteName: e.target.value })} />
+              <TextInput autoCapitalize="none" autoCorrect="off" spellCheck={false} value={draft.siteName ?? ''} placeholder="default" onChange={(e) => patch({ siteName: e.target.value })} />
             </Field>
             {apiKeyMode ? (
               <SecretField label="API key" hasSecret={hasApiKey} value={draft.apiKey} clearPending={draft.clearApiKey}
@@ -81,7 +131,7 @@ export default function UnifiTab({ data }: { data: SettingsBundle }) {
             ) : (
               <>
                 <Field label="Username">
-                  <TextInput value={draft.username ?? ''} autoComplete="off" onChange={(e) => patch({ username: e.target.value })} />
+                  <TextInput value={draft.username ?? ''} autoComplete="off" autoCapitalize="none" autoCorrect="off" spellCheck={false} onChange={(e) => patch({ username: e.target.value })} />
                 </Field>
                 <SecretField label="Password" hasSecret={hasPassword} value={draft.password} clearPending={draft.clearPassword}
                   onChange={(v) => patch({ password: v, clearPassword: false })}
@@ -111,7 +161,7 @@ export default function UnifiTab({ data }: { data: SettingsBundle }) {
               <div className="field-hint">When disabled, scheduled updates pause. “Run now” still works.</div>
             </div>
             <NumberField label="Interval (seconds)" hint="Recommended 60-600, minimum 30" value={draft.updaterIntervalSeconds}
-              min={30} max={86400} step={5} disabled={!draft.updaterEnabled} error={intervalErr}
+              min={30} max={86400} step={1} disabled={!draft.updaterEnabled} error={intervalErr}
               onChange={(v) => patch({ updaterIntervalSeconds: v })} />
             <NumberField label="Known client cutoff (days)" hint="Import only known/offline clients seen within this many days. 0 disables the cutoff."
               value={draft.knownClientCutoffDays} min={0} max={3650} error={cutoffErr}
@@ -130,13 +180,7 @@ export default function UnifiTab({ data }: { data: SettingsBundle }) {
           </div>
 
           <div className="settings-foot">
-            <span className="grow row muted small">
-              <Badge tone={status.data.lastError ? 'bad' : last ? 'ok' : 'neutral'}>{status.data.lastError ? 'Error' : last ? 'OK' : 'Never run'}</Badge>
-              <span>
-                Last run: {last ? last.toLocaleString() : '—'}
-                {status.data.lastError ? ` • ${status.data.lastError}` : last ? ` • Changed: ${status.data.lastChangedCount}` : ''}
-              </span>
-            </span>
+            <StatusLine status={status.data} />
             <button type="button" className="btn" disabled={run.isPending} onClick={() => run.mutate()}>Run updater now</button>
             <button type="button" className="btn" disabled={!dirty || save.isPending} onClick={reset}>Discard</button>
             <button type="submit" className="btn primary" disabled={!dirty || invalid || save.isPending}>{save.isPending ? 'Saving…' : 'Save changes'}</button>

@@ -9,7 +9,7 @@ export interface SubnetRow {
   id: number; name: string; cidr: string; description: string | null; vlanId: number | null;
   dhcpRangeStart: string | null; dhcpRangeEnd: string | null; dns1: string | null; dns2: string | null;
   validCidr: boolean; usableRange: string | null; usable: number | null; total: number | null;
-  usedIps: number; seenIps?: number; clients: number; devices: number; offline: number; nextFreeIps: string[];
+  usedIps: number; seenIps?: number; reservedIps?: number; freeIps?: number | null; clients: number; devices: number; offline: number; nextFreeIps: string[];
 }
 export interface SubnetList { freeIpCount: number; items: SubnetRow[] }
 

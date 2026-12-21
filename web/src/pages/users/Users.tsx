@@ -33,7 +33,7 @@ export default function Users() {
     <div className="row-actions">
       <button className="btn sm" onClick={() => setDlg({ kind: 'roles', user: u })}>Roles</button>
       <button className="btn sm" onClick={() => setDlg({ kind: 'reset', user: u })}>Reset password</button>
-      <button className="btn sm danger" disabled={u.isSelf} title={u.isSelf ? 'You cannot delete your own account' : undefined}
+      <button className="btn sm danger act-del" disabled={u.isSelf} title={u.isSelf ? 'You cannot delete your own account' : undefined}
         onClick={() => setDlg({ kind: 'delete', user: u })}>Delete</button>
     </div>
   );

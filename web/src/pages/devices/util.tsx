@@ -16,6 +16,7 @@ export const Icon = {
   external: () => svg(<><path d="M14 4h6v6M20 4l-9 9M18 14v5a1 1 0 01-1 1H5a1 1 0 01-1-1V7a1 1 0 011-1h5" /></>, 14),
   plus: () => svg(<path d="M12 5v14M5 12h14" />),
   download: () => svg(<><path d="M12 4v11M7 11l5 5 5-5M4 20h16" /></>),
+  filter: () => svg(<path d="M3 5h18l-7 8v6l-4 2v-8z" />),
 };
 
 export function ConnIcon({ d }: { d: DeviceRow }) {

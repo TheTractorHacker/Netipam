@@ -1,7 +1,7 @@
 import { useEffect, useRef, type ReactNode } from 'react';
 import { Link } from 'react-router-dom';
 import { useQuery } from '@tanstack/react-query';
-import { Badge, ErrorNote, Spinner } from '../../components/kit';
+import { Badge, ErrorNote, Spinner, useScrollLock } from '../../components/kit';
 import { devicesApi, type DeviceRow } from './api';
 import { Icon, StatusDot, absRel, statusTitle } from './util';
 
@@ -22,6 +22,7 @@ export default function DeviceDrawer({ id, canEdit, withLastSeen, onClose, onEdi
   const q = useQuery({ queryKey: ['devices', 'detail', id], queryFn: () => devicesApi.get(id) });
   const ref = useRef<HTMLElement>(null);
 
+  useScrollLock();
   const closeRef = useRef(onClose);
   closeRef.current = onClose;
 
@@ -54,7 +55,7 @@ export default function DeviceDrawer({ id, canEdit, withLastSeen, onClose, onEdi
             {d && <StatusDot d={d} withLastSeen={withLastSeen} />}
             <h2>{d?.name ?? 'Loading…'}</h2>
           </div>
-          <button className="btn ghost sm" onClick={onClose} aria-label="Close details">✕</button>
+          <button className="btn ghost sm modal-x" onClick={onClose} aria-label="Close details">✕</button>
         </div>
 
         <div className="dev-drawer-body">
@@ -75,7 +76,7 @@ export default function DeviceDrawer({ id, canEdit, withLastSeen, onClose, onEdi
                 {d.accessHref && <a className="btn sm" href={d.accessHref} target="_blank" rel="noopener noreferrer">Open {Icon.external()}</a>}
                 <Link className="btn sm" to={`/devices/${d.id}/history`}>{Icon.history()} History</Link>
                 {canEdit && <button className="btn sm" onClick={() => onEdit(d)}>{Icon.edit()} Edit</button>}
-                {canEdit && <button className="btn sm danger" onClick={() => onDelete(d)}>{Icon.trash()} Delete</button>}
+                {canEdit && <button className="btn sm danger act-del dev-drawer-del" onClick={() => onDelete(d)}>{Icon.trash()} Delete</button>}
               </div>
 
               <h3 className="dev-h3">Network</h3>
@@ -101,22 +102,30 @@ export default function DeviceDrawer({ id, canEdit, withLastSeen, onClose, onEdi
                 <Item label="Monitor check">{d.ipTooltip && d.ipDisplay ? d.ipTooltip : null}</Item>
               </dl>
 
-              <h3 className="dev-h3">Placement</h3>
-              <dl className="dev-dl">
-                <Item label="Location">{d.location}</Item>
-                <Item label="Rack">{d.rack}</Item>
-                <Item label="Asset #">{d.assetNumber}</Item>
-              </dl>
+              {(d.location || d.rack || d.assetNumber) && (
+                <>
+                  <h3 className="dev-h3">Placement</h3>
+                  <dl className="dev-dl">
+                    <Item label="Location">{d.location}</Item>
+                    <Item label="Rack">{d.rack}</Item>
+                    <Item label="Asset #">{d.assetNumber}</Item>
+                  </dl>
+                </>
+              )}
 
-              <h3 className="dev-h3">Hardware and source</h3>
-              <dl className="dev-dl">
-                <Item label="Manufacturer">{d.manufacturer}</Item>
-                <Item label="Model">{d.model}</Item>
-                <Item label="OS">{d.operatingSystem}</Item>
-                <Item label="Source">{d.source}</Item>
-                <Item label="Used / New">{d.usedNew}</Item>
-                <Item label="Source date">{d.sourceDateText}</Item>
-              </dl>
+              {(d.manufacturer || d.model || d.operatingSystem || d.source || d.usedNew || d.sourceDateText) && (
+                <>
+                  <h3 className="dev-h3">Hardware and source</h3>
+                  <dl className="dev-dl">
+                    <Item label="Manufacturer">{d.manufacturer}</Item>
+                    <Item label="Model">{d.model}</Item>
+                    <Item label="OS">{d.operatingSystem}</Item>
+                    <Item label="Source">{d.source}</Item>
+                    <Item label="Used / New">{d.usedNew}</Item>
+                    <Item label="Source date">{d.sourceDateText}</Item>
+                  </dl>
+                </>
+              )}
 
               {(d.isProxmoxHost || d.accessCategory || d.accessLink) && (
                 <>

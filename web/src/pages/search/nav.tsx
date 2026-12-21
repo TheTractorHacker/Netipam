@@ -11,7 +11,7 @@ export function inApp(path: string): boolean {
 /** Returns a function that navigates in-app when a React route exists, else to the classic page. */
 export function useGo() {
   const navigate = useNavigate();
-  return (path: string) => (inApp(path) ? navigate(path) : window.location.assign(path));
+  return (path: string, replace = false) => (inApp(path) ? navigate(path, { replace }) : window.location.assign(path));
 }
 
 /** Link that stays in the SPA when the target is ported, and falls back to the classic page otherwise. */

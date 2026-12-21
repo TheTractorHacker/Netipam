@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent } from 'react';
+import { useState, type FormEvent } from 'react';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
 import { Field, Modal, Select, TextInput, useToast } from '../../components/kit';
 import { PasswordField, passwordValid } from './PasswordFields';
@@ -10,21 +10,12 @@ const ROLE_HELP: Record<string, string> = {
   Viewer: 'Read-only',
 };
 
-/** Modal focuses its header close button on mount; move focus to the first field right after. */
-function useInitialFocus(selector: string) {
-  useEffect(() => {
-    const t = setTimeout(() => document.querySelector<HTMLElement>(`.modal-body ${selector}`)?.focus(), 0);
-    return () => clearTimeout(t);
-  }, [selector]);
-}
-
 function useDone(onClose: () => void) {
   const qc = useQueryClient();
   return () => { qc.invalidateQueries({ queryKey: ['users'] }); onClose(); };
 }
 
 export function AddUserDialog({ allRoles, onClose }: { allRoles: string[]; onClose: () => void }) {
-  useInitialFocus('input');
   const toast = useToast();
   const done = useDone(onClose);
   const [username, setUsername] = useState('');
@@ -45,7 +36,7 @@ export function AddUserDialog({ allRoles, onClose }: { allRoles: string[]; onClo
       </>}>
       <form id="users-add" className="users-form" onSubmit={submit}>
         <Field label="Username">
-          <TextInput value={username} autoComplete="off" onChange={(e) => setUsername(e.target.value)} />
+          <TextInput value={username} autoComplete="off" autoCapitalize="none" autoCorrect="off" spellCheck={false} maxLength={256} onChange={(e) => setUsername(e.target.value)} />
         </Field>
         <PasswordField label="Password" value={password} onChange={setPassword} />
         <Field label="Role">
@@ -60,7 +51,6 @@ export function AddUserDialog({ allRoles, onClose }: { allRoles: string[]; onClo
 }
 
 export function EditRolesDialog({ user, allRoles, onClose }: { user: UserRow; allRoles: string[]; onClose: () => void }) {
-  useInitialFocus('input');
   const toast = useToast();
   const done = useDone(onClose);
   const [sel, setSel] = useState<string[]>(user.roles);
@@ -92,7 +82,6 @@ export function EditRolesDialog({ user, allRoles, onClose }: { user: UserRow; al
 }
 
 export function ResetPasswordDialog({ user, onClose }: { user: UserRow; onClose: () => void }) {
-  useInitialFocus('input');
   const toast = useToast();
   const [pw, setPw] = useState('');
   const m = useMutation({
@@ -117,7 +106,6 @@ export function ResetPasswordDialog({ user, onClose }: { user: UserRow; onClose:
 }
 
 export function ChangePasswordDialog({ onClose }: { onClose: () => void }) {
-  useInitialFocus('input');
   const toast = useToast();
   const [cur, setCur] = useState('');
   const [pw, setPw] = useState('');

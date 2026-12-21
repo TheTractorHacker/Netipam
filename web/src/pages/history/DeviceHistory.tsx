@@ -99,7 +99,7 @@ export default function DeviceHistoryPage() {
         <div className="card flush">
           <table className="table">
             <thead>
-              <tr><th className="w1"><span className="sr-only" style={{ position: 'absolute', left: -9999 }}>Expand</span></th>
+              <tr><th className="w1"><span className="sr-only">Expand</span></th>
                 <th>Date</th><th>Online</th><th>Offline</th><th>Uptime %</th></tr>
             </thead>
             <tbody>

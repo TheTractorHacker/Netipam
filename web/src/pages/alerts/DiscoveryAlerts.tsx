@@ -2,7 +2,7 @@ import { useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { alertsApi, type DiscoveryAlert, type AddDiscoveryBody } from './api';
 import { PageHeader } from '../../components/ui';
-import { ConfirmDialog, Field, Modal, TextInput, useToast } from '../../components/kit';
+import { ConfirmDialog, Field, Modal, TextInput, inputHints, useToast } from '../../components/kit';
 import { useCan } from '../../auth';
 import { AlertTabs, QueryState, ViewToggle } from './AlertsCommon';
 import { absTime, relTime } from './format';
@@ -24,7 +24,7 @@ function ReviewDialog({ alert, onClose, onSave, saving }: {
     }>
       <form className="alerts-form" onSubmit={(e) => { e.preventDefault(); onSave(f); }}>
         <Field label="Name"><TextInput value={f.name} onChange={set('name')} /></Field>
-        <Field label="Hostname"><TextInput value={f.hostname} onChange={set('hostname')} /></Field>
+        <Field label="Hostname"><TextInput value={f.hostname} onChange={set('hostname')} {...inputHints.hostname} /></Field>
         <Field label="MAC address"><TextInput value={alert.mac} disabled /></Field>
         <Field label="IP address"><TextInput value={alert.ip ?? ''} disabled /></Field>
         <Field label="Upstream device"><TextInput value={f.upstreamDeviceName} onChange={set('upstreamDeviceName')} /></Field>

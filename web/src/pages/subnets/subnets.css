@@ -88,3 +88,25 @@
 .subnets-grouphead { margin: 0 0 6px; font-size: 13px; font-weight: 600; color: var(--muted); }
 .subnets-crumb .subnets-chip { padding: 2px 4px 2px 10px; }
 @media (max-width: 560px) { .subnets-selbar { position: static; } .subnets-selinput { max-width: none; } }
+
+/* Free-address actions in the IP dialog */
+.subnets-add { display: flex; flex-wrap: wrap; gap: 8px; }
+.subnets-subhead { margin: 4px 0 -6px; font-size: 12px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); font-weight: 600; }
+@media (max-width: 640px) { .subnets-add .btn { flex: 1 1 140px; } }
+
+/* Phones: one compact stat strip so the map sits near the top */
+@media (max-width: 760px) {
+  .subnets-stats { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(max-content, 1fr); grid-template-columns: none; gap: 6px; margin-bottom: 12px; }
+  .subnets-stats .stat { min-width: 0; padding: 7px 5px; border-radius: 8px; }
+  .subnets-stats .stat-label { font-size: 10px; letter-spacing: 0; text-transform: none; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .subnets-stats .stat-value { font-size: 15px; overflow: hidden; text-overflow: ellipsis; }
+  .subnets-filters { gap: 8px 12px; }
+  .subnets-filters .search { max-width: none; flex-basis: 100%; }
+  .subnets-legend { gap: 4px 12px; font-size: 11px; }
+  .subnets-map { grid-template-columns: repeat(auto-fill, minmax(42px, 1fr)); }
+}
+@media (pointer: coarse) { .subnets-cell { height: 38px; font-size: 12px; } .subnets-cell:hover { transform: none; } }
+@media (max-width: 640px) {
+  .subnets-dev dl { grid-template-columns: 96px minmax(0, 1fr); }
+  .subnets-table td.st-actions .row-actions .btn { flex: 0 0 auto; }
+}
