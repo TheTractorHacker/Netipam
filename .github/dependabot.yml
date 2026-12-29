@@ -1,0 +1,11 @@
+# Base images are pinned by digest; this proposes the updates so they keep getting security fixes.
+version: 2
+updates:
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: weekly
+  - package-ecosystem: docker-compose
+    directory: /
+    schedule:
+      interval: weekly

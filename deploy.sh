@@ -10,10 +10,13 @@ IMAGE="${IMAGE:-netipam-dev:pg}"
 BACKUP_DIR="${BACKUP_DIR:-$HOME/Netipam/backups}"
 SRC="$(cd "$(dirname "$0")" && pwd)"
 
+# Backups hold password hashes and encrypted controller secrets: owner-only (the folder mode also covers
+# backups written by earlier versions of this script).
 mkdir -p "$BACKUP_DIR"
+chmod 700 "$BACKUP_DIR"
 stamp="$(date +%Y%m%d-%H%M%S)"
 echo ">> Backing up database to $BACKUP_DIR/netipam-$stamp.sql.gz"
-docker exec "$DB_CONTAINER" pg_dump -U netipam netipam | gzip > "$BACKUP_DIR/netipam-$stamp.sql.gz"
+(umask 077; docker exec "$DB_CONTAINER" pg_dump -U netipam netipam | gzip > "$BACKUP_DIR/netipam-$stamp.sql.gz")
 
 echo ">> Building $IMAGE from $SRC"
 docker build -t "$IMAGE" "$SRC"

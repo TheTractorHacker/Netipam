@@ -1,8 +1,15 @@
 services:
   netipam:
-    image: nodeplex/netipam:latest
+    # Built from this checkout, so you run the code you have (not an upstream image).
+    build: .
+    image: netipam:local
     container_name: netipam
     restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    # Only what the entrypoint needs to hand /data to the app user and then drop root.
+    cap_drop: [ALL]
+    cap_add: [CHOWN, DAC_OVERRIDE, FOWNER, SETGID, SETUID]
     ports:
       - "7088:7088"
     environment:

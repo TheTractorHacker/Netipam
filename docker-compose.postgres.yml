@@ -1,24 +1,36 @@
 services:
   postgres:
-    image: postgres:17
+    image: postgres:17@sha256:00bac32e99d4924150fa2a55aa5ae7ef0cea493b04f9484af55219ca20152a57
+    security_opt:
+      - no-new-privileges:true
     container_name: netipam-db
     restart: unless-stopped
     environment:
       POSTGRES_DB: netipam
-      POSTGRES_USER: netipam
-      POSTGRES_PASSWORD: change-me
+      POSTGRES_USER: postgres
+      # Put both passwords in a .env file next to this compose file (never commit it).
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
+      NETIPAM_DB_PASSWORD: ${NETIPAM_DB_PASSWORD:?set NETIPAM_DB_PASSWORD}
     volumes:
       - ./pgdata:/var/lib/postgresql/data
+      - ./docker/postgres-init:/docker-entrypoint-initdb.d:ro
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U netipam -d netipam"]
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U netipam -d netipam"]
       interval: 5s
       timeout: 3s
       retries: 10
 
   netipam:
-    image: nodeplex/netipam:latest
+    # Built from this checkout, so you run the code you have (not an upstream image).
+    build: .
+    image: netipam:local
     container_name: netipam
     restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    # Only what the entrypoint needs to hand /data to the app user and then drop root.
+    cap_drop: [ALL]
+    cap_add: [CHOWN, DAC_OVERRIDE, FOWNER, SETGID, SETUID]
     depends_on:
       postgres:
         condition: service_healthy
@@ -28,7 +40,7 @@ services:
       ASPNETCORE_ENVIRONMENT: "Production"
       ASPNETCORE_URLS: "http://+:7088"
       Netipam__Provider: "Postgres"
-      ConnectionStrings__Default: "Host=postgres;Port=5432;Database=netipam;Username=netipam;Password=change-me"
+      ConnectionStrings__Default: "Host=postgres;Port=5432;Database=netipam;Username=netipam;Password=${NETIPAM_DB_PASSWORD}"
       Netipam__AutoMigrate: "true"
       TZ: "America/New_York"
     volumes:

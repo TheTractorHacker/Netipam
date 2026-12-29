@@ -7,6 +7,7 @@ using Netipam.Services;
 using Netipam.Unifi;
 using System.Net;
 using Microsoft.AspNetCore.DataProtection;
+using Microsoft.AspNetCore.HttpOverrides;
 
 var builder = WebApplication.CreateBuilder(args);
 
@@ -158,7 +159,7 @@ builder.Services.Configure<UnifiOptions>(builder.Configuration.GetSection("Unifi
 builder.Services.Configure<ProxmoxOptions>(builder.Configuration.GetSection("Proxmox"));
 builder.Services.AddHttpClient<UnifiApiClient>()
     .ConfigureHttpClient(c => c.Timeout = TimeSpan.FromSeconds(20))
-    .ConfigurePrimaryHttpMessageHandler(() =>
+    .ConfigurePrimaryHttpMessageHandler(services =>
     {
         // Short connect timeout so a firewalled or wrong address fails in seconds, not 20.
         return new SocketsHttpHandler
@@ -175,13 +176,15 @@ builder.Services.AddHttpClient<UnifiApiClient>()
             ConnectTimeout = TimeSpan.FromSeconds(5),
             SslOptions = new System.Net.Security.SslClientAuthenticationOptions
             {
-                RemoteCertificateValidationCallback = (_, _, _, _) => true
+                RemoteCertificateValidationCallback = Netipam.Unifi.ControllerCertificates.Validator("Unifi",
+                    Netipam.Unifi.ControllerCertificates.ParsePins(builder.Configuration["Unifi:CertificateSha256"]),
+                    services.GetRequiredService<ILogger<UnifiApiClient>>())
             }
         };
     });
 builder.Services.AddHttpClient<ProxmoxApiClient>()
     .ConfigureHttpClient(c => c.Timeout = TimeSpan.FromSeconds(30))
-    .ConfigurePrimaryHttpMessageHandler(() =>
+    .ConfigurePrimaryHttpMessageHandler(services =>
     {
         // Short connect timeout so an unroutable host fails in seconds, not 100.
         return new SocketsHttpHandler
@@ -195,7 +198,9 @@ builder.Services.AddHttpClient<ProxmoxApiClient>()
             ConnectTimeout = TimeSpan.FromSeconds(5),
             SslOptions = new System.Net.Security.SslClientAuthenticationOptions
             {
-                RemoteCertificateValidationCallback = (_, _, _, _) => true
+                RemoteCertificateValidationCallback = Netipam.Unifi.ControllerCertificates.Validator("Proxmox",
+                    Netipam.Unifi.ControllerCertificates.ParsePins(builder.Configuration["Proxmox:CertificateSha256"]),
+                    services.GetRequiredService<ILogger<ProxmoxApiClient>>())
             }
         };
     });
@@ -222,7 +227,28 @@ builder.Services.AddRateLimiter(o =>
 
 builder.Services.AddResponseCompression(o => o.EnableForHttps = true);
 
+// Behind a reverse proxy, set Netipam:TrustedProxies to the proxy's address or network (comma separated, e.g.
+// "172.18.0.0/16") so the client address and https scheme it reports are used. Unset: those headers are ignored.
+var trustedProxies = (builder.Configuration["Netipam:TrustedProxies"] ?? "")
+    .Split([',', ';', ' '], StringSplitOptions.RemoveEmptyEntries);
+
 var app = builder.Build();
+
+if (trustedProxies.Length > 0)
+{
+    var forwarded = new ForwardedHeadersOptions
+    {
+        ForwardedHeaders = ForwardedHeaders.XForwardedFor | ForwardedHeaders.XForwardedProto
+    };
+    forwarded.KnownProxies.Clear();
+    forwarded.KnownIPNetworks.Clear();
+    foreach (var entry in trustedProxies)
+    {
+        if (entry.Contains('/')) forwarded.KnownIPNetworks.Add(System.Net.IPNetwork.Parse(entry));
+        else forwarded.KnownProxies.Add(IPAddress.Parse(entry));
+    }
+    app.UseForwardedHeaders(forwarded); // first, so everything after sees the real client and scheme
+}
 
 // Migrate + seed Identity (roles + admin user)
 if (builder.Configuration.GetValue<bool>("Netipam:AutoMigrate"))

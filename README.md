@@ -9,6 +9,9 @@ More information on Netipam can be found at https://netipam.com
 
 ## Linux (Ubuntu/Debian/RockyLinux/AlmaLinux/RHEL/CentOS/Fedora)
 
+> **Note:** this installer downloads the **upstream** release, which does not include the changes or security
+> fixes in this repository. To run this code, use Docker (below).
+
 Installer provides options to install, update or uninstall 
 
 `wget https://github.com/nodeplex/Netipam/releases/download/v0.8.7/install-netipam-0.8.7.sh`<br>
@@ -17,19 +20,15 @@ Installer provides options to install, update or uninstall
 
 ## Docker
 
-Prereqs: Docker + Docker Compose.
+Prereqs: Docker + Docker Compose. The compose files build Netipam from this checkout.
 
-#### Create a folder and add the compose file:
+#### Get the code and start it:
 
-  If you store your Docker containers in a different folder, adjust the `/opt` below accordingly
-  
-  `mkdir -p /opt/netipam`<br>
-  Save docker-compose.yml in /opt/netipam<br>
+  `git clone <this repository> netipam && cd netipam`<br>
+  `docker compose up -d --build`<br>
 
-#### Start the container:
-
-  `cd /opt/netipam`<br>
-  `docker compose up -d`<br>
+For PostgreSQL, create a `.env` file with `POSTGRES_PASSWORD=...` and `NETIPAM_DB_PASSWORD=...`, then use
+`docker compose -f docker-compose.postgres.yml up -d --build`.
 
 #### Open the app:
 
@@ -37,17 +36,22 @@ Prereqs: Docker + Docker Compose.
 
 ## Synology (Container Manager)
 
-Create a folder on the NAS:<br>
-Example: /volume1/docker/netipam<br>
+Copy this repository to a folder on the NAS (for example `/volume1/docker/netipam`), then in
+Container Manager → Projects → Create, select that folder and compose file and deploy.
 
-Place docker-compose.yml in that folder (or you can upload when creating the project).
-
-Open Container Manager → Projects → Create.<br>
-
-Select the folder and compose file (or upload it), then deploy.<br>
-
-Open Netipam:<br> 
+Open Netipam:<br>
 `http://<nas-ip>:7088`<br>
+
+## Security notes
+
+- **HTTPS.** Netipam serves plain HTTP. To encrypt logins, put it behind a reverse proxy that terminates TLS and
+  preserves the `Host` header, set `Netipam__TrustedProxies` to the proxy's address or network, and stop publishing
+  port 7088 to the rest of the network.
+- **Controller certificates.** UniFi and Proxmox certificates are accepted unchecked by default (they are usually
+  self-signed). The log prints each certificate's fingerprint; set `Unifi__CertificateSha256` or
+  `Proxmox__CertificateSha256` (comma separated) to refuse anything else.
+- **Container user.** The container starts as root, gives `/data` to user 1654, then runs the app as that user.
+  Backups or scripts on the host that read `/data` may need `sudo`.
 
 ### Port choice
 
