@@ -15,11 +15,16 @@ public static class ControllerCertificates
 {
     private static readonly ConcurrentDictionary<string, bool> Reported = new();
 
-    public static IReadOnlySet<string> ParsePins(string? configured) =>
-        (configured ?? "")
+    public static IReadOnlySet<string> ParsePins(string? configured)
+    {
+        var pins = (configured ?? "")
             .Split([',', ';', ' '], StringSplitOptions.RemoveEmptyEntries)
             .Select(p => p.Replace(":", "").ToUpperInvariant())
             .ToHashSet();
+        // Something was configured but holds no fingerprint: the intent was to pin, so match nothing.
+        if (pins.Count == 0 && !string.IsNullOrWhiteSpace(configured)) pins.Add("INVALID");
+        return pins;
+    }
 
     public static RemoteCertificateValidationCallback Validator(string label, IReadOnlySet<string> pins, ILogger log) =>
         (_, certificate, _, errors) =>

@@ -51,7 +51,8 @@ Open Netipam:<br>
   self-signed). The log prints each certificate's fingerprint; set `Unifi__CertificateSha256` or
   `Proxmox__CertificateSha256` (comma separated) to refuse anything else.
 - **Container user.** The container starts as root, gives `/data` to user 1654, then runs the app as that user.
-  Backups or scripts on the host that read `/data` may need `sudo`.
+  Backups or scripts on the host that read `/data` may need `sudo`. If `/data` cannot be handed over, the
+  container stops; set `NETIPAM_ALLOW_ROOT=1` to run it as root instead.
 
 ### Port choice
 

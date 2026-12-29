@@ -74,6 +74,10 @@ start -e Proxmox__CertificateSha256=$PIN
 post /api/auth/login '{"username":"admin","password":"Passw0rdTest1"}' >/dev/null
 check "matching pin connects" "$(probe | grep -c 401)" 1
 
+start -e Proxmox__CertificateSha256=,
+post /api/auth/login '{"username":"admin","password":"Passw0rdTest1"}' >/dev/null
+check "pin setting with no fingerprint refuses" "$(probe | grep -c 401)" 0
+
 # Behind a trusted proxy.
 start -e Netipam__TrustedProxies=$NET.0/24
 check "trusted proxy: https gives a Secure cookie" "$(login -H 'X-Forwarded-Proto: https' | grep -ci '^set-cookie:.*; secure')" 1
@@ -81,6 +85,21 @@ bad() { status -H 'Content-Type: application/json' -H "X-Forwarded-For: $1" -d '
 for _ in $(seq 25); do last="$(bad 203.0.113.1)"; done
 check "trusted proxy: one client is rate limited" "$last" 429
 check "trusted proxy: another client is not"      "$(bad 203.0.113.2)" 401
+
+# The entrypoint must not fall back to root on its own.
+run_ep() {  # volume-setup command, then extra docker run arguments
+  docker rm -f $N >/dev/null 2>&1; docker volume rm $N-data >/dev/null 2>&1; docker volume create $N-data >/dev/null
+  docker run --rm -v $N-data:/data alpine sh -c "$1"; shift
+  docker run -d --name $N -v $N-data:/data -e Netipam__AutoMigrate=true "$@" "$IMG" >/dev/null; sleep 6
+}
+state() { docker inspect -f '{{.State.Running}}' $N; }
+NOCHOWN="--cap-drop ALL --cap-add SETUID --cap-add SETGID"
+run_ep 'mkdir /data/keys' $NOCHOWN
+check "stops when /data cannot be handed over" "$(state)" false
+run_ep 'mkdir /data/keys' $NOCHOWN -e NETIPAM_ALLOW_ROOT=1
+check "NETIPAM_ALLOW_ROOT=1 runs as root" "$(state):$(docker exec $N awk '/^Uid:/{print $2}' /proc/1/status 2>/dev/null)" true:0
+run_ep 'mkdir /data/elsewhere && ln -s /data/elsewhere /data/keys'
+check "stops when the key folder is a symlink" "$(state)" false
 
 echo; [ "$fails" = 0 ] && echo "All checks passed." || echo "$fails check(s) failed."
 exit $((fails > 0))

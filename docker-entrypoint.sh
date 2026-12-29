@@ -9,13 +9,23 @@ uid="${APP_UID:-1654}"
 # Already unprivileged (compose "user:" or docker run --user): just run.
 [ "$(id -u)" = "0" ] || exec $APP "$@"
 
+# Never continue as root by accident: stop, unless the operator explicitly allows it.
+give_up() {
+    if [ "${NETIPAM_ALLOW_ROOT:-}" = "1" ]; then
+        echo "netipam: WARNING: $1; running as root because NETIPAM_ALLOW_ROOT=1." >&2
+        exec $APP
+    fi
+    echo "netipam: ERROR: $1. See README, 'Container user' (NETIPAM_ALLOW_ROOT=1 runs as root instead)." >&2
+    exit 1
+}
+
+# mkdir and chmod follow symlinks, so a link planted in /data could point them elsewhere.
+[ ! -L /data/keys ] || give_up "/data/keys is a symbolic link"
+
 # chown -h changes a symlink itself, never its target.
-if ! { mkdir -p /data/keys &&
-       find /data \( ! -user "$uid" -o ! -group "$uid" \) -exec chown -h "$uid:$uid" {} + &&
-       chmod 700 /data/keys; }; then
-    echo "netipam: WARNING: could not give /data to user $uid; still running as root. See README, 'Container user'." >&2
-    exec $APP "$@"
-fi
+{ mkdir -p /data/keys &&
+  find /data \( ! -user "$uid" -o ! -group "$uid" \) -exec chown -h "$uid:$uid" {} + &&
+  chmod 700 /data/keys; } || give_up "could not give /data to user $uid"
 
 export HOME=/home/app
 
